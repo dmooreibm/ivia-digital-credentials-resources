@@ -144,6 +144,11 @@ spec:
             configMapKeyRef:
               name: oid4vc-config-dmv
               key: IBM_VERIFY_FIDO2_RELYING_PARTY_ID
+        - name: OID4VCI_WALLET_CLIENT_ID
+          valueFrom:
+            configMapKeyRef:
+              name: oid4vc-config-dmv
+              key: OID4VCI_WALLET_CLIENT_ID
         volumeMounts:
         - name: webapps-tls
           mountPath: /certs

@@ -1,92 +1,112 @@
 ##############################################################################
 # iviadc
 
-apiVersion: v1
-kind: Pod
-
+apiVersion: apps/v1
+kind: Deployment
 metadata:
   name: iviadc
   labels:
     app: iviadc
 
 spec:
-  serviceAccountName: isva-vc
-  automountServiceAccountToken: false
-  volumes:
-    - name: config-volume
-      configMap:
-        name: isva-vc-iviadcvc
-    - name: ca-cert
-      configMap:
-        name: isva-vc-iviadc-ca
-
-  imagePullSecrets:
-  - name: isva-vc-repo-dal
-
-  containers:
-    - name: iviadc
-
-      # The fully qualified name of the image.
-      image: icr.io/ivia/ivia-digital-credentials:26.09
-      imagePullPolicy: Always
-
-      # The port on which the container will be listening.
-      ports:
-        - containerPort: 9720
-        
-      resources:
-        limits:
-          memory: "512Mi"
-        requests:
-          memory: "256Mi"
-
-      # Environment definition.
-      env:
-        - name: YAML_FILE
-          value: /var/config/config.yaml
-        - name: LOGGING_CONSOLE_FORMAT
-          value: "basic"
-        - name: IBM_API_EXPLORER
-          value: "1"
-
-      volumeMounts:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: iviadc
+  template:
+    metadata:
+      labels:
+        app: iviadc
+    spec:
+      serviceAccountName: isva-vc
+      automountServiceAccountToken: false
+      volumes:
         - name: config-volume
-          mountPath: /var/config
+          configMap:
+            name: isva-vc-iviadcvc
         - name: ca-cert
-          mountPath: /etc/ssl/certs/iviadc-ca.pem
-          subPath: iviadc-ca.pem
+          configMap:
+            name: isva-vc-iviadc-ca
+        # Under the restricted-v2 SCC the container runs as an arbitrary UID,
+        # which cannot write to these image directories (owned by 'agency').
+        # The server writes its generated TLS key/cert to /certs and the
+        # public CA cert to /var/agency/certs at startup.
+        - name: certs
+          emptyDir: {}
+        - name: agency-certs
+          emptyDir: {}
 
-      # The liveness and readiness probes are used by Kubernetes
-      # to obtain the health of the container.
-      livenessProbe:
-        exec:
-          command:
-          - /sbin/health_check.sh
-          - liveness
-        initialDelaySeconds: 5
-        periodSeconds: 15
-        timeoutSeconds: 5
-        failureThreshold: 20
+      imagePullSecrets:
+      - name: isva-vc-repo-dal
 
-      readinessProbe:
-        exec:
-          command:
-          - /sbin/health_check.sh
-          - readiness
-        initialDelaySeconds: 5
-        periodSeconds: 15
-        timeoutSeconds: 5
-        failureThreshold: 20
+      containers:
+        - name: iviadc
 
-      startupProbe:
-        exec:
-          command:
-          - /sbin/health_check.sh
-          - startup
-        initialDelaySeconds: 10
-        periodSeconds: 15
-        timeoutSeconds: 5
-        failureThreshold: 30
+          # The fully qualified name of the image.
+          image: icr.io/ivia/ivia-digital-credentials:26.09
+          imagePullPolicy: Always
+
+          # The port on which the container will be listening.
+          ports:
+            - containerPort: 9720
+            
+          resources:
+            limits:
+              memory: "512Mi"
+            requests:
+              memory: "256Mi"
+
+          # Environment definition.
+          env:
+            - name: YAML_FILE
+              value: /var/config/config.yaml
+            - name: LOGGING_CONSOLE_FORMAT
+              value: "basic"
+            - name: IBM_API_EXPLORER
+              value: "1"
+
+          volumeMounts:
+            - name: config-volume
+              mountPath: /var/config
+            - name: ca-cert
+              mountPath: /etc/ssl/certs/iviadc-ca.pem
+              subPath: iviadc-ca.pem
+            - name: certs
+              mountPath: /certs
+            - name: agency-certs
+              mountPath: /var/agency/certs
+
+          # The liveness and readiness probes are used by Kubernetes
+          # to obtain the health of the container.
+          livenessProbe:
+            exec:
+              command:
+              - /sbin/health_check.sh
+              - liveness
+            initialDelaySeconds: 5
+            periodSeconds: 15
+            timeoutSeconds: 5
+            failureThreshold: 20
+
+          readinessProbe:
+            exec:
+              command:
+              - /sbin/health_check.sh
+              - readiness
+            initialDelaySeconds: 5
+            periodSeconds: 15
+            timeoutSeconds: 5
+            failureThreshold: 20
+
+          startupProbe:
+            exec:
+              command:
+              - /sbin/health_check.sh
+              - startup
+            initialDelaySeconds: 10
+            periodSeconds: 15
+            timeoutSeconds: 5
+            failureThreshold: 30
 
 ---
 # The exported services. Note this is a cluster ip service only.
@@ -101,4 +121,3 @@ spec:
       protocol: TCP
   selector:
     app: iviadc
-

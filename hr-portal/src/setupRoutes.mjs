@@ -37,6 +37,9 @@ const clientId = process.env.REACT_APP_HR_CLIENT_ID || '';
 const clientSecret = process.env.REACT_APP_HR_CLIENT_SECRET || '';
 const redirectUri = process.env.REACT_APP_HR_REDIRECT_URL || '';
 const logoutRedirectUri = process.env.REACT_APP_HR_LOGOUT_REDIRECT_URL || process.env.HR_LOGOUT_REDIRECT_URL || '';
+// Pinned client ID of the shared OID4VCI wallet application in IBM Verify
+const oid4vciWalletClientId = process.env.OID4VCI_WALLET_CLIENT_ID || 'default_demo_wallet';
+
 
 // --- Token storage ---
 const tokenStorage = { accessToken: '', expiresAt: 0 };

@@ -149,6 +149,11 @@ spec:
             configMapKeyRef:
               name: oid4vc-config-bank
               key: IBM_VERIFY_FIDO2_RELYING_PARTY_ID
+        - name: OID4VCI_WALLET_CLIENT_ID
+          valueFrom:
+            configMapKeyRef:
+              name: oid4vc-config-bank
+              key: OID4VCI_WALLET_CLIENT_ID
         - name: PROJECT_NAME
           valueFrom:
             configMapKeyRef:

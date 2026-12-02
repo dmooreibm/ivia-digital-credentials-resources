@@ -17,7 +17,11 @@ openssl x509 -req -in $CSR -CA $CA_PUBLIC -CAkey $CA_PRIVATE \
 
 if [ ! -z "$PRIV_PUB" ]; then
   cat $PRIVATE_KEY $PUBLIC_CERT > $PRIV_PUB
-fi 
+fi
+
+# Ensure generated files are readable by container users (UID may differ in CI/DinD)
+chmod a+r $PRIVATE_KEY $PUBLIC_CERT
+[ ! -z "$PRIV_PUB" ] && chmod a+r $PRIV_PUB
 
 echo
 echo "Public key certificate: "

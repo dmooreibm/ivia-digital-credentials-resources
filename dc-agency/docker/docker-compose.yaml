@@ -10,6 +10,11 @@ services:
       - ./postgres_config:/var/postgres/config:ro
       - ./postgres_config/postgresql_update_hba.sh:/docker-entrypoint-initdb.d/postgresql_update_hba.sh:ro
       - ./iviadc-ca.pem:/etc/ssl/certs/iviadc-ca.pem:ro
+    healthcheck:
+      test: ["CMD-SHELL", "$(find /usr/pgsql-*/bin/pg_isready | head -1) -h /run/postgresql -U diagency"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
   iviadcop:
     container_name: iviadcop
     image: icr.io/ivia/ivia-oidc-provider:25.10
@@ -20,7 +25,8 @@ services:
       - ./iviadc-ca.pem:/etc/ssl/certs/iviadc-ca.pem:ro
       - ./iviadc-ca.pem:/var/isvaop/config/iviadc-ca.pem:ro
     depends_on:
-      - iviadcdb
+      iviadcdb:
+        condition: service_healthy
   iviadcgw:
     container_name: iviadcgw
     image: icr.io/ibmappgateway/ibm-application-gateway:26.06
@@ -35,6 +41,7 @@ services:
   iviadc:
     container_name: iviadc
     image: icr.io/ivia/ivia-digital-credentials:26.09
+    restart: on-failure
     ports:
       - "9720:9720"
     volumes:
@@ -49,9 +56,12 @@ services:
       timeout: 5s
       retries: 20
     depends_on:
-      - iviadcdb
-      - iviadcop
-      - iviadcgw
+      iviadcdb:
+        condition: service_healthy
+      iviadcop:
+        condition: service_started
+      iviadcgw:
+        condition: service_started
 networks:
   default:
     name: iviadc-demo

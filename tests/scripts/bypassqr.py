@@ -3,16 +3,17 @@ import base64
 import getpass
 import hashlib
 import json
+import os
 import secrets
+import subprocess
 import time
 import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.parse import parse_qs, quote, urljoin, urlparse
+from urllib.parse import parse_qs, quote, urljoin, urlparse, urlencode
 
 import cbor2
-import requests
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
@@ -27,11 +28,196 @@ from pycose.messages import Sign1Message
 from typing import Callable, Dict, List, Optional
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
+_DEBUG = False  # set to True by --debug at startup
+
+# ── HTTP via curl ─────────────────────────────────────────────────────────────
+#
+# All HTTPS calls go through curl rather than Python requests/urllib3/LibreSSL.
+# Some IBM Verify SaaS endpoints send a TLS 1.3 HelloRetryRequest that
+# LibreSSL 2.8.3 (macOS system Python) mishandles, raising
+# TLSV1_ALERT_INTERNAL_ERROR.  curl uses macOS SecureTransport and is unaffected.
+
+def _get_cacert_arg(ca_bundle=None):
+    """Return ['--cacert', path] when ca_bundle or CUSTOM_CA_PATH is set."""
+    path = ca_bundle or os.environ.get('CUSTOM_CA_PATH')
+    if path and os.path.exists(str(path)):
+        return ['--cacert', str(path)]
+    return []
+
+
+class _CurlResponse:
+    """Minimal requests.Response-alike returned by _CurlSession."""
+    def __init__(self, status_code: int, text: str, headers: dict = None,
+                 request_method: str = None, request_url: str = None,
+                 request_headers: dict = None, request_body: str = None):
+        self.status_code = status_code
+        self.text = text
+        self.headers = headers or {}
+        self.request_method = request_method
+        self.request_url = request_url
+        self.request_headers = request_headers or {}
+        self.request_body = request_body
+        self._json_cache = None
+
+    @property
+    def ok(self):
+        return self.status_code < 400
+
+    def json(self):
+        if self._json_cache is None:
+            self._json_cache = json.loads(self.text)
+        return self._json_cache
+
+
+class _CookieJar:
+    """Simple name→value cookie store with requests-compatible .set() API."""
+    def __init__(self):
+        self._cookies = {}
+
+    def set(self, name, value, **kwargs):
+        self._cookies[name] = value
+
+    def to_header(self):
+        return "; ".join(f"{k}={v}" for k, v in self._cookies.items())
+
+    def update_from_set_cookie(self, set_cookie_header):
+        """Parse a single Set-Cookie header value and store the cookie name/value."""
+        if not set_cookie_header:
+            return
+        parts = set_cookie_header.split(";")
+        if parts:
+            name_value = parts[0].strip()
+            if "=" in name_value:
+                name, value = name_value.split("=", 1)
+                self._cookies[name.strip()] = value.strip()
+
+
+class _SessionHeaders:
+    """Dict-like header store with .update() API."""
+    def __init__(self):
+        self._headers = {}
+
+    def update(self, d):
+        self._headers.update(d)
+
+    def items(self):
+        return self._headers.items()
+
+
+class _CurlSession:
+    """Drop-in for requests.Session — every method dispatches to curl."""
+
+    def __init__(self, ca_bundle=None):
+        self._ca_bundle = ca_bundle
+        self.cookies = _CookieJar()
+        self.headers = _SessionHeaders()
+        self.trust_env = False
+        self.verify = None  # accepted but unused — ca_bundle takes precedence
+
+    def _request(self, method: str, url: str, headers: dict = None,
+                 data=None, json_body=None, params=None,
+                 allow_redirects=True, verify=None) -> _CurlResponse:
+        ca = self._ca_bundle or verify
+        if params:
+            url = url + "?" + urlencode(params)
+        cmd = ["curl", "-s", "-w", "\n%{http_code}", "-D", "-", "-X", method, url]
+        cmd += _get_cacert_arg(ca)
+        if not allow_redirects:
+            pass  # default curl does not follow redirects; -L would enable them
+        else:
+            cmd += ["-L"]
+        # Collect all effective request headers for debug logging
+        effective_headers = {}
+        # Session-level cookies
+        cookie_header = self.cookies.to_header()
+        if cookie_header:
+            cmd += ["-H", f"Cookie: {cookie_header}"]
+            effective_headers["Cookie"] = cookie_header
+        # Session-level headers
+        for k, v in self.headers.items():
+            cmd += ["-H", f"{k}: {v}"]
+            effective_headers[k] = v
+        # Per-request headers
+        has_content_type = headers and any(k.lower() == "content-type" for k in headers)
+        if headers:
+            for k, v in headers.items():
+                cmd += ["-H", f"{k}: {v}"]
+                effective_headers[k] = v
+        # Effective request body (for debug logging)
+        effective_body = None
+        if json_body is not None:
+            if not has_content_type:
+                cmd += ["-H", "Content-Type: application/json"]
+                effective_headers["Content-Type"] = "application/json"
+            body_str = json.dumps(json_body)
+            cmd += ["-d", body_str]
+            effective_body = body_str
+        elif data is not None:
+            body_str = urlencode(data) if isinstance(data, dict) else str(data)
+            cmd += ["-d", body_str]
+            effective_body = body_str
+        result = subprocess.run(cmd, capture_output=True, text=True)
+        if result.returncode != 0:
+            raise RuntimeError(
+                f"curl {method} {url} failed (exit {result.returncode}): "
+                f"{result.stderr.strip() or result.stdout.strip()}"
+            )
+        # With -D -, stdout is: <response headers>\r\n\r\n<body>\n<status_code>
+        raw = result.stdout
+        if "\r\n\r\n" in raw:
+            headers_raw, rest = raw.split("\r\n\r\n", 1)
+        elif "\n\n" in raw:
+            headers_raw, rest = raw.split("\n\n", 1)
+        else:
+            headers_raw, rest = "", raw
+        *body_lines, status_line = rest.splitlines()
+        body = "\n".join(body_lines)
+        # Parse response headers into a dict (last value wins for duplicates)
+        resp_headers = {}
+        for line in headers_raw.splitlines():
+            if ":" in line:
+                h_name, _, h_val = line.partition(":")
+                resp_headers[h_name.strip().lower()] = h_val.strip()
+                if h_name.strip().lower() == "set-cookie":
+                    self.cookies.update_from_set_cookie(h_val.strip())
+        try:
+            status_code = int(status_line.strip())
+        except ValueError:
+            status_code = 0
+        return _CurlResponse(
+            status_code, body, resp_headers,
+            request_method=method,
+            request_url=url,
+            request_headers=effective_headers,
+            request_body=effective_body,
+        )
+
+    def get(self, url, **kw):   # noqa: E301
+        return self._request("GET", url, headers=kw.get("headers"),
+                             params=kw.get("params"), verify=kw.get("verify"),
+                             allow_redirects=kw.get("allow_redirects", True))
+
+    def post(self, url, **kw):
+        return self._request("POST", url, headers=kw.get("headers"),
+                             data=kw.get("data"), json_body=kw.get("json"),
+                             verify=kw.get("verify"),
+                             allow_redirects=kw.get("allow_redirects", True))
+
+    def put(self, url, **kw):
+        return self._request("PUT", url, headers=kw.get("headers"),
+                             data=kw.get("data"), json_body=kw.get("json"),
+                             verify=kw.get("verify"),
+                             allow_redirects=kw.get("allow_redirects", True))
+
+    def delete(self, url, **kw):
+        return self._request("DELETE", url, headers=kw.get("headers"),
+                             params=kw.get("params"), verify=kw.get("verify"),
+                             allow_redirects=kw.get("allow_redirects", True))
 ENV_FILE = REPOSITORY_ROOT / ".env"
 CA_BUNDLE = REPOSITORY_ROOT / "dc-agency/docker/ca-bundle.pem"
 DEFAULT_SESSION_FILE = REPOSITORY_ROOT / "tests/artifacts/holder-session.json"
 DEFAULT_WITH_QR_CODE = False
-DEFAULT_WALLET_REDIRECT_URI = "openid-credential-offer://"
+DEFAULT_WALLET_REDIRECT_URI = "openid-credential-offer://offer"
 DEFAULT_HOLDER_CLIENT_ID = "00000000-0000-4000-8000-000000000000_vcholders"
 DEFAULT_BROWSER_TIMEOUT_SECONDS = 300
 DEFAULT_VERIFIER_STATUS_POLL_ATTEMPTS = 5
@@ -136,9 +322,12 @@ def summarise_wallet_authorization(wallet_authorization):
     }
 
 
-def prompt_oauth_credentials():
-    username = input("OAuth username: ").strip()
-    password = getpass.getpass("OAuth password: ")
+def prompt_oauth_credentials(username=None, password=None):
+    # non-interactive (CI) runs supply both values; otherwise fall back to prompting.
+    if not username:
+        username = input("OAuth username: ").strip()
+    if not password:
+        password = getpass.getpass("OAuth password: ")
     if not username or not password:
         raise RuntimeError("An OAuth username and password are required.")
     return username, password
@@ -167,6 +356,7 @@ class WorkflowSession:
     verification_status: Optional[dict] = None
     verification_statuses: Dict[str, dict] = field(default_factory=dict)
     loan_application_status: Optional[dict] = None
+    bank_close_account_status: Optional[dict] = None
     holder_debug: Optional[dict] = None
     completed_steps: List[str] = field(default_factory=list)
     notes: List[str] = field(default_factory=list)
@@ -214,10 +404,52 @@ def validate_env_values(values):
     return values
 
 
+def debug_dump(label, response=None, *, body=None):
+    """Print debug information when --debug is active."""
+    if not _DEBUG:
+        return
+    print(f"[debug] {label}", flush=True)
+    if response is not None:
+        # _CurlResponse stores request metadata directly on itself.
+        # requests.Response stores it on .request (PreparedRequest).
+        req = getattr(response, "request", None)
+        req_method = getattr(response, "request_method", None) or (req and req.method)
+        req_url    = getattr(response, "request_url",    None) or (req and req.url)
+        req_hdrs   = getattr(response, "request_headers", None) or (req and dict(req.headers)) or {}
+        req_body   = getattr(response, "request_body",   None) or (req and req.body)
+        if req_method and req_url:
+            print(f"[debug]   {req_method} {req_url}", flush=True)
+        if req_hdrs:
+            print("[debug]   request headers:", flush=True)
+            for k, v in req_hdrs.items():
+                print(f"[debug]     {k}: {v}", flush=True)
+        if req_body:
+            try:
+                parsed = json.loads(req_body)
+                print(f"[debug]   request body: {json.dumps(parsed, indent=2)}", flush=True)
+            except (ValueError, TypeError):
+                print(f"[debug]   request body: {req_body}", flush=True)
+        print(f"[debug]   response {response.status_code}", flush=True)
+        resp_hdrs = getattr(response, "headers", {})
+        if resp_hdrs:
+            print("[debug]   response headers:", flush=True)
+            for k, v in resp_hdrs.items():
+                print(f"[debug]     {k}: {v}", flush=True)
+        try:
+            parsed = response.json()
+            print(f"[debug]   response body: {json.dumps(parsed, indent=2)}", flush=True)
+        except ValueError:
+            print(f"[debug]   response body: {response.text[:2000]}", flush=True)
+    if body is not None:
+        print(f"[debug]   {json.dumps(body, indent=2)}", flush=True)
+
+
 def require_ok(response, label):
     if response.ok:
+        debug_dump(label, response)
         return
 
+    debug_dump(f"{label} — FAILED", response)
     raise RuntimeError(f"{label} failed: {response.status_code} {response.text}")
 
 
@@ -290,6 +522,13 @@ def summarise_http_response(response):
         "content_type": content_type,
         "body": body,
     }
+
+
+def safe_playwright_response_json(response):
+    try:
+        return response.json()
+    except Exception:
+        return {}
 
 
 def summarised_response_message(response_summary):
@@ -606,16 +845,18 @@ class BrowserAuthClient:
                 cookie_options["domain"] = cookie_domain
             session.cookies.set(cookie["name"], cookie["value"], **cookie_options)
 
-    def complete_wallet_authorization(self, authorization_url, wallet_session):
+    def complete_wallet_authorization(self, authorization_url, wallet_session, redirect_uri=DEFAULT_WALLET_REDIRECT_URI):
         self.copy_browser_cookies_to(wallet_session)
         next_url = authorization_url
 
-        for _ in range(10):
+        for hop in range(10):
+            debug_dump(f"Wallet authorize hop {hop} — GET {next_url[:120]}")
             response = wallet_session.get(next_url, allow_redirects=False, timeout=30)
             location = response.headers.get("location")
+            debug_dump(f"Wallet authorize hop {hop} — response {response.status_code} location={location!r:.200}")
             if location:
                 next_url = urljoin(next_url, location)
-                if self._is_callback(next_url, DEFAULT_WALLET_REDIRECT_URI):
+                if self._is_callback(next_url, redirect_uri):
                     return next_url
                 if urlparse(next_url).scheme in {"http", "https"}:
                     continue
@@ -710,9 +951,7 @@ class IssuerClient:
         self.issuer_app_url = issuer_app_url.rstrip("/")
         self.ca_bundle = str(ca_bundle)
         self.offer_payload_builder = offer_payload_builder
-        self.session = requests.Session()
-        self.session.trust_env = False
-        self.session.verify = self.ca_bundle
+        self.session = _CurlSession(ca_bundle=self.ca_bundle)
         self.session.headers.update({"Accept": "application/json"})
 
     def verify_option_for_url(self, url):
@@ -780,13 +1019,15 @@ class WalletClient:
         ca_bundle,
         holder_client_id=DEFAULT_HOLDER_CLIENT_ID,
         redirect_uri=DEFAULT_WALLET_REDIRECT_URI,
+        oid4vci_wallet_client_id=None,
+        env_values=None,
     ):
         self.holder_client_id = holder_client_id
         self.redirect_uri = redirect_uri
+        self.oid4vci_wallet_client_id = oid4vci_wallet_client_id
+        self.env_values = env_values or {}
         self.ca_bundle = str(ca_bundle)
-        self.session = requests.Session()
-        self.session.trust_env = False
-        self.session.verify = self.ca_bundle
+        self.session = _CurlSession(ca_bundle=self.ca_bundle)
         self.session.headers.update({"Accept": "application/json"})
         self.holder_token_status = None
         self.credential_status = {}
@@ -876,20 +1117,25 @@ class WalletClient:
         raw_signature = r_value.to_bytes(32, "big") + s_value.to_bytes(32, "big")
         return f"{encoded_header}.{encoded_payload}.{base64url_encode(raw_signature)}"
 
-    def authorize_wallet(self, credential_offer_payload, credential_configuration_id, redirect_uri, code_verifier, browser_auth):
+    def authorize_wallet(self, credential_offer_payload, credential_configuration_id, redirect_uri, code_verifier, browser_auth, credential_key=None):
         # The holder needs an actual OAuth browser session, not a resource-owner-password grant.
         credential_issuer = credential_offer_payload["credential_issuer"]
         authorization_server = credential_offer_payload["grants"]["authorization_code"]["authorization_server"]
-        wallet_client_id = credential_offer_payload["grants"]["authorization_code"]["client_id"]
+        
+        fallback_client_id = self.oid4vci_wallet_client_id or "default_demo_wallet"
+        wallet_client_id = credential_offer_payload["grants"]["authorization_code"].get("client_id", fallback_client_id)
         issuer_state = credential_offer_payload["grants"]["authorization_code"]["issuer_state"]
+
+        print(f"[bypassqr] Authorizing wallet with client ID: {wallet_client_id} and redirect URI: {redirect_uri}", flush=True)
 
         authorize_url = (
             f"{authorization_server}/authorize?"
-            + requests.compat.urlencode(
+            + urlencode(
                 {
                     "client_id": wallet_client_id,
                     "response_type": "code",
                     "redirect_uri": redirect_uri,
+                    "scope": f"openid {credential_configuration_id}",
                     "code_challenge": self.pkce_s256_challenge(code_verifier),
                     "code_challenge_method": "S256",
                     "authorization_details": json.dumps(
@@ -901,30 +1147,38 @@ class WalletClient:
             )
         )
 
-        callback_url = browser_auth.complete_wallet_authorization(authorize_url, self.session)
+        debug_dump(f"Authorize wallet — URL", body={"authorize_url": authorize_url})
+        callback_url = browser_auth.complete_wallet_authorization(authorize_url, self.session, redirect_uri)
         return {
             "authorization_server": authorization_server,
             "credential_issuer": credential_issuer,
             "wallet_client_id": wallet_client_id,
+            "wallet_client_secret": None,
             "redirect_uri": redirect_uri,
             "authorization_code": authorization_code_from_callback(callback_url),
             "state": parse_uri_query(callback_url).get("state", ""),
             "authentication": "playwright_browser",
         }
 
-    def exchange_wallet_code(self, authorization_server, wallet_client_id, authorization_code, redirect_uri, code_verifier):
+    def exchange_wallet_code(self, authorization_server, wallet_client_id, authorization_code, redirect_uri, code_verifier, wallet_client_secret=None):
         # once we have the authorization code, we trade it for the wallet access token just like a normal client.
         token_url = f"{authorization_server}/token"
+        request_data = {
+            "grant_type": "authorization_code",
+            "client_id": wallet_client_id,
+            "code": authorization_code,
+            "redirect_uri": redirect_uri,
+            "code_verifier": code_verifier,
+        }
+        if wallet_client_secret:
+            request_data["client_secret"] = wallet_client_secret
+
+        print(f"[bypassqr] Exchanging authorization code at {token_url} using client ID: {wallet_client_id}", flush=True)
+        debug_dump(f"Exchange wallet authorization code at {token_url} — request", body=request_data)
         response = self.session.post(
             token_url,
             headers={"Content-Type": "application/x-www-form-urlencoded"},
-            data={
-                "grant_type": "authorization_code",
-                "client_id": wallet_client_id,
-                "code": authorization_code,
-                "redirect_uri": redirect_uri,
-                "code_verifier": code_verifier,
-            },
+            data=request_data,
             timeout=30,
         )
         require_ok(response, f"Exchange wallet authorization code at {token_url}")
@@ -944,7 +1198,6 @@ class WalletClient:
             headers={
                 "Accept": "application/json",
                 "Content-Type": "application/json",
-                "Authorization": f"Bearer {access_token}",
             },
             json={},
             timeout=30,
@@ -955,6 +1208,13 @@ class WalletClient:
     def issue_credential(self, credential_endpoint, access_token, credential_configuration_id, proof_jwt):
         # this is the moment the holder actually receives the credential,
         # after proving possession of the wallet key through the jwt proof.
+        request_body = {
+            "credential_configuration_id": credential_configuration_id,
+            "proofs": {
+                "jwt": [proof_jwt],
+            },
+        }
+        debug_dump(f"Issue credential at {credential_endpoint} — request", body=request_body)
         response = self.session.post(
             credential_endpoint,
             headers={
@@ -962,12 +1222,7 @@ class WalletClient:
                 "Content-Type": "application/json",
                 "Authorization": f"Bearer {access_token}",
             },
-            json={
-                "credential_configuration_id": credential_configuration_id,
-                "proofs": {
-                    "jwt": [proof_jwt],
-                },
-            },
+            json=request_body,
             timeout=30,
         )
         require_ok(response, f"Issue credential at {credential_endpoint}")
@@ -1185,6 +1440,7 @@ class WalletClient:
         }
 
         credential_offer_payload = self.parse_credential_offer(credential_offer_url)
+        debug_dump("Parsed credential offer payload", body=credential_offer_payload)
         credential_configuration_id = self.credential_configuration_id(credential_offer_payload)
         code_verifier = self.generate_pkce_verifier()
         wallet_authorization = self.authorize_wallet(
@@ -1193,6 +1449,7 @@ class WalletClient:
             self.redirect_uri,
             code_verifier,
             browser_auth,
+            credential_key=credential_key,
         )
         wallet_token = self.exchange_wallet_code(
             wallet_authorization["authorization_server"],
@@ -1200,6 +1457,7 @@ class WalletClient:
             wallet_authorization["authorization_code"],
             wallet_authorization["redirect_uri"],
             code_verifier,
+            wallet_client_secret=wallet_authorization.get("wallet_client_secret"),
         )
         issuer_metadata = self.fetch_credential_issuer_metadata(wallet_authorization["credential_issuer"])
         nonce_payload = self.fetch_issuer_nonce(issuer_metadata["nonce_endpoint"], wallet_token["access_token"])
@@ -1543,9 +1801,7 @@ class WalletClient:
 class VerifierClient:
     def __init__(self, verifier_app_url, ca_bundle):
         self.verifier_app_url = verifier_app_url.rstrip("/")
-        self.session = requests.Session()
-        self.session.trust_env = False
-        self.session.verify = str(ca_bundle)
+        self.session = _CurlSession(ca_bundle=str(ca_bundle))
         self.session.headers.update({"Accept": "application/json"})
 
     def start_verification_exchange(self, with_qr_code, purpose=BANK_SIGNUP_PURPOSE):
@@ -1625,6 +1881,35 @@ class VerifierClient:
         }
         require_ok(response, "Create bank account through bank app")
         return signup_response
+
+    def close_bank_account(self, workflow_session):
+        response = self.session.delete(
+            f"{self.verifier_app_url}/api/account",
+            headers={"Content-Type": "application/json"},
+            timeout=30,
+        )
+        response_summary = summarise_http_response(response)
+        response_message = summarised_response_message(response_summary)
+
+        if not response.ok and "IBM Verify signup is not configured. Missing:" in response_message:
+            workflow_session.bank_close_account_status = {
+                **skipped_status("Skipped bank account close because IBM Verify signup is not configured in this deployment."),
+                "verifier_app_url": self.verifier_app_url,
+                "response": response_summary,
+            }
+            workflow_session.notes.append(response_message)
+            return None
+
+        workflow_session.bank_close_account_status = {
+            "completed": response.ok,
+            "message": "Closed the bank account and destroyed the session through the bank app route."
+            if response.ok
+            else "The bank app route rejected the account close request.",
+            "verifier_app_url": self.verifier_app_url,
+            "response": response_summary,
+        }
+        require_ok(response, "Close bank account through bank app")
+        return response.json() if response.ok else None
 
     def poll_verification_status(self, workflow_session, purpose=BANK_SIGNUP_PURPOSE):
         # the verifier app keeps exchange state server-side,
@@ -1857,6 +2142,10 @@ def run_api_workflow(
     submit_loan_application(workflow_session, loan_application_payload)
     mark_step_completed(workflow_session, "loan_application_submitted")
 
+    verifier_client.close_bank_account(workflow_session)
+    if workflow_session.bank_close_account_status and workflow_session.bank_close_account_status.get("completed"):
+        mark_step_completed(workflow_session, "bank_account_closed")
+
 
 def run_visual_workflow(
     arguments,
@@ -1950,7 +2239,7 @@ def run_visual_workflow(
     ) as signup_response_info:
         bank_page.get_by_role("button", name="Complete Application", exact=True).click()
     signup_response = signup_response_info.value
-    signup_response_body = signup_response.json()
+    signup_response_body = safe_playwright_response_json(signup_response)
     signup_payload = build_bank_signup_payload(
         signup_verification_result.get("attributes")
         if isinstance(signup_verification_result, dict)
@@ -2030,6 +2319,36 @@ def run_visual_workflow(
     mark_step_completed(workflow_session, "loan_application_submitted")
     visual.show(bank_page, "Bank displayed the final loan-submission confirmation.", delay_seconds=3)
 
+    bank_page.get_by_role("button", name="Close my account", exact=True).click()
+    dialog = bank_page.get_by_role("dialog")
+    dialog.wait_for(state="visible", timeout=30_000)
+    visual.show(bank_page, "Bank opened the close-account confirmation dialog.")
+    with bank_page.expect_response(
+        lambda response: response.url.endswith("/api/account") and response.request.method == "DELETE",
+        timeout=30_000,
+    ) as close_response_info:
+        dialog.get_by_role("button", name="Close my account", exact=True).click()
+    close_response = close_response_info.value
+    close_response_body = safe_playwright_response_json(close_response)
+    workflow_session.bank_close_account_status = {
+        "completed": close_response.ok,
+        "message": "Closed the bank account and destroyed the session through the visual UI.",
+        "verifier_app_url": verifier_client.verifier_app_url,
+        "close_response": {
+            "status_code": close_response.status,
+            "ok": close_response.ok,
+            "content_type": close_response.headers.get("content-type", ""),
+            "body": close_response_body,
+        },
+    }
+    if not close_response.ok:
+        raise RuntimeError(
+            f"Close bank account through the visible Bank app failed: "
+            f"{close_response.status} {close_response_body}"
+        )
+    mark_step_completed(workflow_session, "bank_account_closed")
+    visual.show(bank_page, "Bank demo account closed and user signed out.", delay_seconds=3)
+
 
 def save_session(workflow_session, file_path):
     # always persist the run artifact, even on failure,
@@ -2051,6 +2370,7 @@ def build_result(workflow_session):
             "hr_issuance_completed": bool(workflow_session.holder_credential_statuses.get("hr", {}).get("completed")),
             "employment_verification_completed": bool(workflow_session.verification_statuses.get(BANK_EMPLOYMENT_PURPOSE, {}).get("completed")),
             "loan_application_completed": bool(workflow_session.loan_application_status and workflow_session.loan_application_status.get("completed")),
+            "bank_close_account_completed": bool(workflow_session.bank_close_account_status and workflow_session.bank_close_account_status.get("completed")),
             "completed_steps": workflow_session.completed_steps,
         },
     }
@@ -2075,13 +2395,30 @@ def parse_arguments():
         help="Seconds to pause on each important page state in --visual mode (default: 1.5).",
     )
     parser.add_argument(
+        "--oauth-username",
+        default=os.environ.get("OAUTH_USERNAME"),
+        help="OAuth username (default: $OAUTH_USERNAME; prompts if unset).",
+    )
+    parser.add_argument(
+        "--oauth-password",
+        default=os.environ.get("OAUTH_PASSWORD"),
+        help="OAuth password (default: $OAUTH_PASSWORD; prompts if unset). "
+        "Prefer the environment variable in CI so the secret is not visible in the process list.",
+    )
+    parser.add_argument(
         "--bank-email",
         required=True,
         help="Email address for the new Bank directory account. It is not a claim in the DMV verification template.",
     )
+    parser.add_argument(
+        "--debug",
+        action="store_true",
+        help="Print full HTTP request/response details for every wallet API call.",
+    )
     arguments = parser.parse_args()
-    if arguments.visual and arguments.headless:
-        parser.error("--visual cannot be combined with --headless.")
+    ignore_headless = os.environ.get("IGNORE_HEADLESS_CHECK", "").lower() in {"1", "true", "yes"}
+    if arguments.visual and arguments.headless and not ignore_headless:
+        parser.error("--visual cannot be combined with --headless (set IGNORE_HEADLESS_CHECK=1 to override).")
     if arguments.visual_step_delay < 0:
         parser.error("--visual-step-delay cannot be negative.")
     return arguments
@@ -2092,8 +2429,10 @@ def main():
     # set up clients, create the DMV offer, start the verifier, let the wallet obtain
     # and present the credential from the two QR/deep-link URLs, poll for the result,
     # and finally save everything into holder-session.json whether it worked or not.
+    global _DEBUG
     arguments = parse_arguments()
-    username, password = prompt_oauth_credentials()
+    _DEBUG = arguments.debug
+    username, password = prompt_oauth_credentials(arguments.oauth_username, arguments.oauth_password)
     env_values = validate_env_values(parse_env_file(ENV_FILE))
     workflow_session = create_workflow_session(env_values)
     issuer_flows = build_issuer_flows(workflow_session)
@@ -2108,6 +2447,8 @@ def main():
     }
     wallet_client = WalletClient(
         ca_bundle=CA_BUNDLE,
+        oid4vci_wallet_client_id=env_values.get("OID4VCI_WALLET_CLIENT_ID"),
+        env_values=env_values,
     )
     verifier_client = VerifierClient(
         workflow_session.verifier_app_url,

@@ -13,5 +13,6 @@ CA_PRIVATE=../iviadc-ca.key
 source ../run-generate-for-single-dir.sh
 
 openssl ecparam -name prime256v1 -genkey -noout -out oid4vci_nonce_private_key.pem
+chmod a+r oid4vci_nonce_private_key.pem
 
 cp -f ${PUBLIC_CERT} ../iag_config/

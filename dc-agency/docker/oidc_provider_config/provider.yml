@@ -140,43 +140,6 @@ clients:
     extension:
       tenantUUID: "00000000-0000-4000-8000-000000000000"
       isHolder: "true"
-  - client_id: 11111111-1111-4111-8111-111111111111
-    client_name: Administrator for tenant1
-    client_secret: secret
-    enabled: true
-    grant_types:
-      - client_credentials
-    scopes:
-      - "admin"
-    extension:
-      tenantUUID: "11111111-1111-4111-8111-111111111111"
-  - client_id: 11111111-1111-4111-8111-111111111111_vcholders
-    client_name: VC Holder for tenant1
-    enabled: true
-    grant_types:
-      - password
-      - refresh_token
-    extension:
-      tenantUUID: "11111111-1111-4111-8111-111111111111"
-      isHolder: "true"
-  - client_id: onpremise_vcholders
-    client_name: VC Holder
-    enabled: true
-    grant_types:
-      - password
-      - refresh_token
-  - client_id: localdeploy_dmv_client
-    client_name: Relying Party Client for the DMV app
-    client_secret: localdeploy_dmv_client_secret
-    enabled: true
-    grant_types:
-      - authorization_code
-    response_types:
-      - code
-    redirect_uris:
-      - http://localhost:8090/logincallback
-      - http://localhost:8091/logincallback
-      - http://localhost:8092/logincallback
   - client_id: admin
     client_name: Administrator for the deployment
     client_secret: secret

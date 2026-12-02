@@ -282,6 +282,109 @@ prompt_for_undeploy_verify_credentials() {
 }
 
 ###############################################################################
+# _get_saas_admin_client BOOTSTRAP_TOKEN
+#   Find or create the diagency-admin ISV API client and export
+#   ADMIN_NAME / ADMIN_PASSWORD with the dc-agency admin entitlements
+#   (dimanageagency, dimanageagentsany).
+#
+#   The bootstrap client only has manageAppAccessAdmin, which is enough to
+#   call /v1.0/apiclients.  The diagency-admin client is the one init.py
+#   must authenticate as to create/delete dc-agency agents.
+#
+#   Reads:  $dmv_verify_base_url
+#   Writes: exported ADMIN_NAME, ADMIN_PASSWORD
+
+_get_saas_admin_client() {
+    local bootstrap_token="$1"
+    local admin_client_name="diagency-admin"
+
+    echo "Looking up ISV API client '${admin_client_name}'..."
+    local identifier
+    identifier=$(curl --silent --location \
+        "${dmv_verify_base_url}/v1.0/apiclients?search=clientName%20contains%20%22${admin_client_name}%22" \
+        --header 'Accept: application/json' \
+        --header "Authorization: Bearer ${bootstrap_token}" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('apiClients',[{}])[0].get('id',''))")
+
+    local location
+    if [[ -z "$identifier" || "$identifier" == "null" ]]; then
+        echo "Admin client '${admin_client_name}' not found — creating it..."
+        local create_response
+        create_response=$(curl --silent --include --location \
+            "${dmv_verify_base_url}/v1.0/apiclients" \
+            --header 'Accept: application/json' \
+            --header 'Content-Type: application/json' \
+            --header "Authorization: Bearer ${bootstrap_token}" \
+            --data "{\"clientName\":\"${admin_client_name}\",\"enabled\":true,\"entitlements\":[\"dimanageagency\",\"dimanageagentsany\",\"manageAppAccessAdmin\"]}")
+        location=$(echo "$create_response" | grep -i '^location:' | sed 's/^[Ll]ocation: *//;s/\r$//')
+        if [[ -z "$location" ]]; then
+            echo "Error: Failed to create admin client. Response:"
+            echo "$create_response"
+            exit 1
+        fi
+    else
+        location="${dmv_verify_base_url}/v1.0/apiclients/${identifier}"
+    fi
+
+    echo "Fetching admin client credentials from ${location}..."
+    local apiclient
+    apiclient=$(curl --silent --location "${location}" \
+        --header 'Accept: application/json' \
+        --header "Authorization: Bearer ${bootstrap_token}")
+
+    export ADMIN_NAME
+    export ADMIN_PASSWORD
+    ADMIN_NAME=$(echo "$apiclient" | python3 -c "import sys,json; print(json.load(sys.stdin).get('clientId',''))")
+    ADMIN_PASSWORD=$(echo "$apiclient" | python3 -c "import sys,json; print(json.load(sys.stdin).get('clientSecret',''))")
+
+    if [[ -z "$ADMIN_NAME" || "$ADMIN_NAME" == "null" || -z "$ADMIN_PASSWORD" || "$ADMIN_PASSWORD" == "null" ]]; then
+        echo "Error: Could not extract clientId/clientSecret from admin client response:"
+        echo "$apiclient"
+        exit 1
+    fi
+    echo "Admin client ready (clientId: ${ADMIN_NAME})."
+}
+
+###############################################################################
+# derive_saas_urls
+#   Derives agency_url / oidc_token_endpoint / vical_url from the ISV SaaS
+#   bootstrap base URL and populates ADMIN_NAME / ADMIN_PASSWORD by finding
+#   or creating the diagency-admin API client.
+#
+#   Called from deploy_locally.sh (inside initialize_environment) and from
+#   deploy_openshift.sh (inside deploy_web_apps when --saas-only is set).
+#
+#   Reads:  $dmv_verify_base_url, $dmv_verify_bootstrap_client_id/secret
+#   Writes: $agency_url, $oidc_token_endpoint, $vical_url (caller scope);
+#           exported ADMIN_NAME, ADMIN_PASSWORD
+
+derive_saas_urls() {
+    agency_url="${dmv_verify_base_url}"
+    oidc_token_endpoint="${dmv_verify_base_url}/oauth2/token"
+    vical_url="${dmv_verify_base_url}"
+
+    # Obtain a bootstrap token using the DMV bootstrap credentials, then use it
+    # to find/create the diagency-admin API client which holds the dc-agency
+    # admin entitlements (dimanageagency, dimanageagentsany).
+    echo "Obtaining ISV bootstrap access token..."
+    local bootstrap_token
+    bootstrap_token=$(curl --silent --location \
+        "${dmv_verify_base_url}/v1.0/endpoint/default/token" \
+        --header 'Content-Type: application/x-www-form-urlencoded' \
+        --data-urlencode "client_id=${dmv_verify_bootstrap_client_id}" \
+        --data-urlencode "client_secret=${dmv_verify_bootstrap_client_secret}" \
+        --data-urlencode 'grant_type=client_credentials' \
+        | python3 -c "import sys,json; print(json.load(sys.stdin).get('access_token',''))")
+
+    if [[ -z "$bootstrap_token" || "$bootstrap_token" == "null" ]]; then
+        echo "Error: Failed to obtain ISV bootstrap access token. Check bootstrap credentials."
+        exit 1
+    fi
+
+    _get_saas_admin_client "$bootstrap_token"
+    echo "Using ISV SaaS agency URL: $agency_url"
+}
+
+###############################################################################
 # teardown_verify_objects
 #   Call verify_setup.py --teardown with all current IBM Verify credential vars.
 #   An optional PROJECT_NAME env var is forwarded when set (OpenShift only).
@@ -299,6 +402,46 @@ teardown_verify_objects() {
     BANK_IBM_VERIFY_BOOTSTRAP_CLIENT_SECRET="$bank_verify_bootstrap_client_secret" \
     PROJECT_NAME="${project_name:-local}" \
     python3 verify_setup.py --teardown
+
+    # Delete the dc-agency agents that were created during deploy.
+    # For SaaS deployments, agency_url and oidc_token_endpoint are derived from
+    # dmv_verify_base_url (same host serves the dc-agency REST API), and
+    # ADMIN_NAME/ADMIN_PASSWORD are exported by derive_saas_urls.
+    # For on-prem deployments, agency_url and oidc_token_endpoint are the local
+    # defaults set at the top of the deploy script; ADMIN_NAME/ADMIN_PASSWORD are
+    # passed here explicitly as the well-known static on-prem credentials so that
+    # init.py never needs to guess which path it is on.
+    local _teardown_agency_url="${agency_url:-${dmv_verify_base_url}}"
+    local _teardown_token_endpoint="${oidc_token_endpoint:-${dmv_verify_base_url}/oauth2/token}"
+    local _teardown_admin_name="${ADMIN_NAME:-00000000-0000-4000-8000-000000000000}"
+    local _teardown_admin_password="${ADMIN_PASSWORD:-secret}"
+
+    # For on-prem deployments CUSTOM_CA_PATH may not be exported (it is only
+    # set during deploy inside initialize_environment).  Re-derive it here from
+    # the well-known dc-agency certificate paths so curl can validate the
+    # self-signed TLS certificate on localhost:8443.
+    local _teardown_ca_path="${CUSTOM_CA_PATH:-}"
+    if [[ -z "$_teardown_ca_path" ]]; then
+        local _ca_bundle="$(pwd)/dc-agency/docker/ca-bundle.pem"
+        local _ca_cert="$(pwd)/dc-agency/docker/iviadc-ca.pem"
+        if [[ -f "$_ca_bundle" ]]; then
+            _teardown_ca_path="$_ca_bundle"
+        elif [[ -f "$_ca_cert" ]]; then
+            _teardown_ca_path="$_ca_cert"
+        fi
+    fi
+
+    echo "Tearing down dc-agency agents..."
+    AGENCY_URL="$_teardown_agency_url" \
+    OIDC_TOKEN_ENDPOINT="$_teardown_token_endpoint" \
+    ADMIN_NAME="$_teardown_admin_name" \
+    ADMIN_PASSWORD="$_teardown_admin_password" \
+    DMV_IBM_VERIFY_BASE_URL="$dmv_verify_base_url" \
+    DMV_IBM_VERIFY_BOOTSTRAP_CLIENT_ID="$dmv_verify_bootstrap_client_id" \
+    DMV_IBM_VERIFY_BOOTSTRAP_CLIENT_SECRET="$dmv_verify_bootstrap_client_secret" \
+    PROJECT_NAME="${project_name:-local}" \
+    CUSTOM_CA_PATH="$_teardown_ca_path" \
+    python3 init.py --teardown-agents
 }
 
 ###############################################################################
@@ -357,6 +500,7 @@ run_init_py() {
     AGENCY_URL="$agency_url" \
     VICAL_BASE_URL="${vical_url:-$agency_url}" \
     OIDC_TOKEN_ENDPOINT="$oidc_token_endpoint" \
+    SAAS_ONLY="${saas_only:-false}" \
     DMV_IBM_VERIFY_BASE_URL="$dmv_verify_base_url" \
     DMV_IBM_VERIFY_BOOTSTRAP_CLIENT_ID="$dmv_verify_bootstrap_client_id" \
     DMV_IBM_VERIFY_BOOTSTRAP_CLIENT_SECRET="$dmv_verify_bootstrap_client_secret" \

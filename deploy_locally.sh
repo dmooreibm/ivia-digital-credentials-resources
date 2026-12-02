@@ -7,8 +7,7 @@
 
 # Load shared helper functions
 # shellcheck source=common_functions.sh
-source "$(dirname "$0")/common_functions.sh"
-
+source "$(dirname "${BASH_SOURCE[0]}")/common_functions.sh"
 ###############################################################################
 # Constants.
 
@@ -23,9 +22,9 @@ Commands:
   undeploy             Undeploy services
 
 Options:
-  --web-apps-only      Deploy/undeploy only the web apps
-  --dc-agency-only     Deploy/undeploy only the dc-agency services
   --debug              Print full IBM Verify app provisioning request/response payloads
+  --saas-only          Deploy/undeploy only the web apps against an ISV SaaS-hosted
+                       dc-agency (no local dc-agency is started or required)
 
   IBM Verify bootstrap credentials (mandatory for web-app 'deploy'):
   --dmv-verify-base-url VALUE               DMV IBM Verify tenant base URL
@@ -53,20 +52,25 @@ Notes:
   - ⚠️  Bank: users and groups will be created in the bank IBM Verify tenant during deployment
   - Each app's .env file is created separately: .env.bank, .env.dmv, .env.hr
   - On 'undeploy', the provisioned IBM Verify objects (apps, FIDO2 RPs, bank group) are deleted
+  - With --saas-only, --dmv-verify-base-url is used as the dc-agency base URL; the same API
+    paths are served at the ISV SaaS hostname so no local dc-agency is needed
 
 Examples:
   $0                   # Deploy both dc-agency and web-apps
   $0 deploy            # Same as above
-  $0 deploy --web-apps-only     # Deploy only web-apps
-  $0 deploy --dc-agency-only    # Deploy only dc-agency services
-  $0 undeploy                   # Stop all services (also tears down IBM Verify objects)
-  $0 undeploy --web-apps-only   # Stop only web-apps (also tears down IBM Verify objects)
-  $0 undeploy --dc-agency-only  # Stop only dc-agency
+  $0 undeploy          # Stop all services (also tears down IBM Verify objects)
   $0 deploy \\
       --dmv-verify-base-url https://demos.verify.ibm.com \\
       --dmv-verify-bootstrap-client-id abc \\
       --dmv-verify-bootstrap-client-secret xyz \\
       --bank-verify-base-url https://bank.verify.ibm.com \\
+      --bank-verify-bootstrap-client-id bk123 \\
+      --bank-verify-bootstrap-client-secret bksecret
+  $0 deploy --saas-only \\
+      --dmv-verify-base-url https://example.verify.ibmcloudsecurity.com \\
+      --dmv-verify-bootstrap-client-id abc \\
+      --dmv-verify-bootstrap-client-secret xyz \\
+      --bank-verify-base-url https://example.verify.ibmcloudsecurity.com \\
       --bank-verify-bootstrap-client-id bk123 \\
       --bank-verify-bootstrap-client-secret bksecret
 "
@@ -208,7 +212,7 @@ prompt_for_missing_values() {
     if [[ "$command" == "deploy" ]]; then
         # IBM Verify bootstrap credentials (shared logic in common_functions.sh)
         prompt_for_verify_credentials
-    elif [[ "$command" == "undeploy" && "$dc_agency_only" != true ]]; then
+    elif [[ "$command" == "undeploy" ]]; then
         # Verify credentials are needed on undeploy to tear down provisioned objects
         prompt_for_undeploy_verify_credentials
     fi
@@ -266,8 +270,10 @@ deploy_dc_agency() {
         # fi
 
         # Start the services
-        docker-compose up -d
-
+        
+    
+        docker-compose up -d --no-color --quiet-pull --wait
+        docker ps
         popd > /dev/null
 
         # Wait for essential services to be ready
@@ -295,15 +301,39 @@ deploy_dc_agency() {
         popd > /dev/null
         echo "DC Agency services have been stopped."
 
-        # Add warning about web apps needing redeployment only when undeploying dc-agency only
-        if [[ "$dc_agency_only" == "true" ]]; then
-            echo ""
-            echo "⚠️  WARNING: If you have web applications (bank-app, dmv-app, hr-portal) currently deployed,"
-            echo "   you will need to redeploy them to ensure they are properly configured"
-            echo "   with the new DC agency services when you start them again."
-            echo ""
-        fi
     fi
+}
+
+# Generate a standalone self-signed TLS certificate for --saas-only local deployments.
+# The cert is written to ./saas-certs/ and reused on subsequent deploys.
+# WEBAPPS_CERT_PATH / WEBAPPS_KEY_PATH are exported for docker-compose-webapps-base.yml.
+ensure_saas_certs() {
+    local cert_dir="$(pwd)/saas-certs"
+    local cert_file="$cert_dir/webapps.crt"
+    local key_file="$cert_dir/webapps.key"
+
+    if [[ -f "$cert_file" && -f "$key_file" ]]; then
+        echo "Reusing existing SaaS web-app TLS certificate at $cert_dir"
+    else
+        echo "Generating standalone self-signed TLS certificate for SaaS web apps..."
+        mkdir -p "$cert_dir"
+        openssl req -x509 -nodes -newkey rsa:2048 \
+            -keyout "$key_file" \
+            -out    "$cert_file" \
+            -days 365 \
+            -subj "/CN=localhost" \
+            -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" \
+            > /dev/null 2>&1
+        if [[ $? -ne 0 ]]; then
+            echo "Error: Failed to generate self-signed certificate. Ensure openssl is installed."
+            exit 1
+        fi
+        echo "TLS certificate generated at $cert_dir"
+        echo "(Your browser will show a certificate warning — import $cert_file into your trust store to suppress it.)"
+    fi
+
+    export WEBAPPS_CERT_PATH="$cert_file"
+    export WEBAPPS_KEY_PATH="$key_file"
 }
 
 # Function to initialize environment for web-apps
@@ -312,26 +342,29 @@ initialize_environment() {
 
     # Install required Python dependencies
     echo "Installing required Python dependencies..."
-    pip install -r requirements.txt
-
+    pip install -r "$(dirname "${BASH_SOURCE[0]}")/requirements.txt"
     # Run init.py with local development values
     echo "Running init.py to initialize the environment..."
 
-    # Set CUSTOM_CA_PATH for localhost deployment with self-signed certificates
-    # Use the CA bundle which includes both the server cert and CA cert for proper chain validation
-    local ca_bundle_path="$(pwd)/dc-agency/docker/ca-bundle.pem"
-    local ca_cert_path="$(pwd)/dc-agency/docker/iviadc-ca.pem"
-
-    if [ -f "$ca_bundle_path" ]; then
-        echo "Setting CUSTOM_CA_PATH to trust self-signed certificates: $ca_bundle_path"
-        export CUSTOM_CA_PATH="$ca_bundle_path"
-    elif [ -f "$ca_cert_path" ]; then
-        echo "Warning: Using CA certificate only (ca-bundle.pem not found): $ca_cert_path"
-        echo "For better compatibility, run './dc-agency/docker/setup.sh' to regenerate certificates."
-        export CUSTOM_CA_PATH="$ca_cert_path"
+    if [[ "$saas_only" == true ]]; then
+        derive_saas_urls
     else
-        echo "Warning: CA certificate not found at $ca_cert_path"
-        echo "Certificate validation may fail. Run './dc-agency/docker/setup.sh' to generate certificates."
+        # Set CUSTOM_CA_PATH for localhost deployment with self-signed certificates
+        # Use the CA bundle which includes both the server cert and CA cert for proper chain validation
+        local ca_bundle_path="$(pwd)/dc-agency/docker/ca-bundle.pem"
+        local ca_cert_path="$(pwd)/dc-agency/docker/iviadc-ca.pem"
+
+        if [ -f "$ca_bundle_path" ]; then
+            echo "Setting CUSTOM_CA_PATH to trust self-signed certificates: $ca_bundle_path"
+            export CUSTOM_CA_PATH="$ca_bundle_path"
+        elif [ -f "$ca_cert_path" ]; then
+            echo "Warning: Using CA certificate only (ca-bundle.pem not found): $ca_cert_path"
+            echo "For better compatibility, run './dc-agency/docker/setup.sh' to regenerate certificates."
+            export CUSTOM_CA_PATH="$ca_cert_path"
+        else
+            echo "Warning: CA certificate not found at $ca_cert_path"
+            echo "Certificate validation may fail. Run './dc-agency/docker/setup.sh' to generate certificates."
+        fi
     fi
 
     run_init_py
@@ -345,30 +378,44 @@ deploy_web_apps() {
     local action=$1
     echo "Deploying web-apps ($action)..."
 
+    # Export cert paths for docker-compose-webapps-base.yml — needed by both
+    # 'up' (to mount the certs) and 'down' (docker-compose validates the file
+    # on teardown too, so blank vars cause "invalid spec" and containers are
+    # left running).
+    if [[ "$saas_only" == true ]]; then
+        export WEBAPPS_CERT_PATH="$(pwd)/saas-certs/webapps.crt"
+        export WEBAPPS_KEY_PATH="$(pwd)/saas-certs/webapps.key"
+    else
+        export WEBAPPS_CERT_PATH="$(pwd)/dc-agency/docker/webapps.crt"
+        export WEBAPPS_KEY_PATH="$(pwd)/dc-agency/docker/webapps.key"
+    fi
+
     if [[ "$action" == "up" ]]; then
-        # Check if DC agency services are running when deploying only web-apps
-        if ! is_container_running "iviadcgw" || ! is_container_running "iviadcop" || ! is_container_running "iviadc"; then
-            echo "Error: DC Agency services are not running. Please start them first with:"
-            echo "  $0 deploy --dc-agency-only"
-            exit 1
-        fi
-
-        # Check if DC agency services are fully functional before initializing environment
-        echo "Checking if DC agency services are fully functional before initializing web apps..."
-        check_dc_agency_services 12
-        local services_status=$?
-
-        if [ $services_status -ne 0 ]; then
-            echo "Warning: DC Agency services are not fully functional yet."
-            echo "Do you want to continue anyway? (y/n)"
-            read -r response
-            if [[ "$response" != "y" ]]; then
-                echo "Deployment aborted."
+        if [[ "$saas_only" != true ]]; then
+            # Check if DC agency services are running before deploying web-apps
+            if ! is_container_running "iviadcgw" || ! is_container_running "iviadcop" || ! is_container_running "iviadc"; then
+                echo "Error: DC Agency services are not running. Please start them first with:"
+                echo "  $0 deploy"
                 exit 1
             fi
-            echo "Continuing with deployment despite potential issues..."
-        else
-            echo "DC Agency services are fully functional. Proceeding with web apps deployment."
+
+            # Check if DC agency services are fully functional before initializing environment
+            echo "Checking if DC agency services are fully functional before initializing web apps..."
+            check_dc_agency_services 12
+            local services_status=$?
+
+            if [ $services_status -ne 0 ]; then
+                echo "Warning: DC Agency services are not fully functional yet."
+                echo "Do you want to continue anyway? (y/n)"
+                read -r response
+                if [[ "$response" != "y" ]]; then
+                    echo "Deployment aborted."
+                    exit 1
+                fi
+                echo "Continuing with deployment despite potential issues..."
+            else
+                echo "DC Agency services are fully functional. Proceeding with web apps deployment."
+            fi
         fi
 
         # Initialize environment before starting web-apps
@@ -390,8 +437,17 @@ deploy_web_apps() {
             exit 1
         fi
 
+        # Ensure TLS certs are in place for --saas-only (standalone self-signed cert)
+        if [[ "$saas_only" == true ]]; then
+            ensure_saas_certs
+        fi
+
         # Start the services using pre-built images
-        docker-compose -f docker-compose-webapps.yml up -d
+        if [[ "$saas_only" == true ]]; then
+            docker-compose -f docker-compose-webapps-base.yml up -d
+        else
+            docker-compose -f docker-compose-webapps-base.yml -f docker-compose-webapps.yml up -d
+        fi
 
         # Wait for web apps to be ready
         wait_for_container "bank-app"
@@ -402,12 +458,22 @@ deploy_web_apps() {
         echo "Bank App URL: https://localhost:8091"
         echo "DMV App URL: https://localhost:8090"
         echo "HR App URL: https://localhost:8092"
-        echo "(Note: your browser will show a certificate warning — the cert is self-signed by the local CA.)"
-        echo "To trust it permanently, import dc-agency/docker/iviadc-ca.pem into your browser/OS trust store."
+        if [[ "$saas_only" != true ]]; then
+            echo "(Note: your browser will show a certificate warning — the cert is self-signed by the local CA.)"
+            echo "To trust it permanently, import dc-agency/docker/iviadc-ca.pem into your browser/OS trust store."
+        fi
 
         save_state
 
     else
+        # For SaaS-only deployments, derive the agency URL and admin client credentials
+        # from the IBM Verify bootstrap credentials before teardown.  On deploy this is
+        # done by derive_saas_urls inside initialize_environment, but that path is not
+        # called on undeploy, so we do it explicitly here.
+        if [[ "$saas_only" == true ]]; then
+            derive_saas_urls
+        fi
+
         # Tear down IBM Verify provisioned objects before stopping containers.
         # Credentials are always available here — prompt_for_missing_values guaranteed
         # they were collected (or passed as flags) before we reached this point.
@@ -419,7 +485,11 @@ deploy_web_apps() {
             return 1
         fi
 
-        docker-compose -f docker-compose-webapps.yml down
+        if [[ "$saas_only" == true ]]; then
+            docker-compose -f docker-compose-webapps-base.yml down
+        else
+            docker-compose -f docker-compose-webapps-base.yml -f docker-compose-webapps.yml down
+        fi
         echo "Web apps have been stopped."
     fi
 }
@@ -429,8 +499,6 @@ deploy_web_apps() {
 
 # Default values
 command="deploy"
-web_apps_only=false
-dc_agency_only=false
 
 # Local development values
 dmv_app_url="https://localhost:8090"
@@ -440,6 +508,8 @@ agency_url="https://localhost:8443/diagency"
 vical_url="https://iviadcgw:8443/diagency"
 oidc_token_endpoint="https://localhost:8443/oauth2/token"
 is_app_prod_deploy="false"
+
+saas_only=false
 
 # IBM Verify bootstrap credentials
 dmv_verify_base_url=""
@@ -464,16 +534,12 @@ fi
 # Parse options
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --web-apps-only)
-            web_apps_only=true
-            shift
-            ;;
-        --dc-agency-only)
-            dc_agency_only=true
-            shift
-            ;;
         --debug)
             verify_setup_debug="true"
+            shift
+            ;;
+        --saas-only)
+            saas_only=true
             shift
             ;;
         --dmv-verify-base-url)
@@ -523,20 +589,12 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-# Validate options
-if [[ "$web_apps_only" == true && "$dc_agency_only" == true ]]; then
-    echo "Error: Cannot specify both --web-apps-only and --dc-agency-only"
-    usage
-fi
-
 # Execute command
 case "$command" in
     "deploy")
         # Prompt for credentials before doing any work
         prompt_for_missing_values
-        if [[ "$dc_agency_only" == true ]]; then
-            deploy_dc_agency "up"
-        elif [[ "$web_apps_only" == true ]]; then
+        if [[ "$saas_only" == true ]]; then
             deploy_web_apps "up"
         else
             # Deploy both, dc-agency first
@@ -546,30 +604,19 @@ case "$command" in
         ;;
     "undeploy")
         # Confirm first, then prompt for credentials — mirrors the OpenShift flow
-        if [[ "$dc_agency_only" == true ]]; then
-            read -p "Are you sure you want to undeploy dc-agency services? (y/n): " confirm
-        elif [[ "$web_apps_only" == true ]]; then
-            read -p "Are you sure you want to undeploy web apps? (y/n): " confirm
-        else
-            read -p "Are you sure you want to undeploy ALL local services? (y/n): " confirm
-        fi
+        read -p "Are you sure you want to undeploy ALL local services? (y/n): " confirm
 
         if [[ "$confirm" != "y" && "$confirm" != "Y" ]]; then
             echo "Undeploy operation cancelled."
             exit 0
         fi
 
-        # Credentials are only needed when web-apps are being undeployed
+        # Credentials are needed on undeploy to tear down provisioned objects
         prompt_for_missing_values
 
-        # Proceed with undeployment
-        if [[ "$dc_agency_only" == true ]]; then
-            deploy_dc_agency "down"
-        elif [[ "$web_apps_only" == true ]]; then
-            deploy_web_apps "down" || exit 1
-        else
-            # Undeploy both, web-apps first (abort if Verify teardown fails)
-            deploy_web_apps "down" || exit 1
+        # Undeploy both, web-apps first (abort if Verify teardown fails)
+        deploy_web_apps "down" || exit 1
+        if [[ "$saas_only" != true ]]; then
             deploy_dc_agency "down"
         fi
         ;;

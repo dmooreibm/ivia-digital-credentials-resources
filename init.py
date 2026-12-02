@@ -7,25 +7,139 @@ credentials environment.
 
 import json
 import os
+import subprocess
 import sys
+import urllib.parse
 from typing import Any
-import requests
 
-def get_verify_option():
-    """
-    Returns the appropriate verify option for requests.
-    - If CUSTOM_CA_PATH is set, use that CA bundle (for localhost with self-signed certs)
-    - Otherwise, use True (system CA bundle for production)
-    - NEVER returns False - certificate validation is always enabled
-    
-    Returns:
-        str or bool: Path to custom CA bundle, or True for system CA bundle
-    """
+# ── HTTP via curl ─────────────────────────────────────────────────────────────
+#
+# All HTTPS calls go through curl rather than Python requests/urllib3/LibreSSL.
+# Some IBM Verify SaaS endpoints (e.g. *.ite4.idng.ibmcloudsecurity.com) send a
+# TLS 1.3 HelloRetryRequest that LibreSSL 2.8.3 (macOS system Python) mishandles,
+# raising TLSV1_ALERT_INTERNAL_ERROR.  curl uses macOS SecureTransport and is
+# unaffected.  CUSTOM_CA_PATH is forwarded as --cacert for on-prem self-signed certs.
+
+def _get_cacert_arg():
+    """Return ['--cacert', path] when CUSTOM_CA_PATH is set, else []."""
     custom_ca = os.environ.get('CUSTOM_CA_PATH')
     if custom_ca and os.path.exists(custom_ca):
         print(f"Using custom CA certificate from: {custom_ca}")
+        return ['--cacert', custom_ca]
+    return []
+
+
+class _CurlResponse:
+    """Minimal requests.Response-alike so existing call-sites need no changes."""
+    def __init__(self, status_code: int, text: str):
+        self.status_code = status_code
+        self.text = text
+        self._json_cache = None
+
+    def json(self):
+        if self._json_cache is None:
+            self._json_cache = json.loads(self.text)
+        return self._json_cache
+
+
+class _CurlSession:
+    """Drop-in for requests.Session — every method dispatches to curl."""
+
+    def _request(self, method: str, url: str, headers: dict = None,
+                 data=None, json_body=None, params=None, verify=None) -> _CurlResponse:
+        # verify is accepted but ignored — curl uses --cacert from _get_cacert_arg() instead
+        if params:
+            url = url + "?" + urllib.parse.urlencode(params)
+        cmd = ["curl", "-s", "-w", "\n%{http_code}", "-X", method, url] + _get_cacert_arg()
+        if _DEBUG:
+            # -D - dumps response headers to stdout before the body
+            cmd += ["-D", "-"]
+        has_content_type = headers and any(k.lower() == "content-type" for k in headers)
+        if headers:
+            for k, v in headers.items():
+                cmd += ["-H", f"{k}: {v}"]
+        if json_body is not None:
+            if not has_content_type:
+                cmd += ["-H", "Content-Type: application/json"]
+            cmd += ["-d", json.dumps(json_body)]
+        elif data is not None:
+            cmd += ["-d", urllib.parse.urlencode(data)
+                    if isinstance(data, dict) else str(data)]
+        result = subprocess.run(cmd, capture_output=True, text=True)
+        if result.returncode != 0:
+            # Build a redacted version of the command for diagnostics — mask any
+            # value that follows a header or -d flag containing 'secret' or
+            # 'Authorization' so credentials are not leaked into logs.
+            safe_cmd = []
+            skip_next = False
+            for i, part in enumerate(cmd):
+                if skip_next:
+                    safe_cmd.append('<redacted>')
+                    skip_next = False
+                elif part in ('-H', '-d') and i + 1 < len(cmd):
+                    safe_cmd.append(part)
+                    nxt = cmd[i + 1]
+                    if any(kw in nxt.lower() for kw in ('secret', 'authorization', 'password')):
+                        skip_next = True
+                    # else: value will be appended normally in next iteration
+                else:
+                    safe_cmd.append(part)
+            raise RuntimeError(
+                f"curl {method} {url} failed (exit {result.returncode})\n"
+                f"  cmd:    {' '.join(safe_cmd)}\n"
+                f"  stderr: {result.stderr.strip() or '(empty)'}\n"
+                f"  stdout: {result.stdout.strip() or '(empty)'}"
+            )
+        *body_lines, status_line = result.stdout.strip().splitlines()
+        if _DEBUG:
+            # With -D -, stdout is: <response headers>\r\n\r\n<body>\n<status_code>
+            # Split at the first blank line to separate headers from body+status.
+            raw = "\n".join(body_lines)
+            if "\r\n\r\n" in raw:
+                resp_headers_raw, body_part = raw.split("\r\n\r\n", 1)
+            elif "\n\n" in raw:
+                resp_headers_raw, body_part = raw.split("\n\n", 1)
+            else:
+                resp_headers_raw, body_part = "", raw
+            print(f"  [debug] response headers for {method} {url}:")
+            for hdr_line in resp_headers_raw.splitlines():
+                print(f"  [debug]   {hdr_line.rstrip()}")
+            body_lines = body_part.splitlines()
+        return _CurlResponse(int(status_line), "\n".join(body_lines))
+
+    def get(self, url, **kw):
+        return self._request("GET", url, headers=kw.get("headers"),
+                             params=kw.get("params"), verify=kw.get("verify"))
+
+    def post(self, url, **kw):
+        return self._request("POST", url, headers=kw.get("headers"),
+                             data=kw.get("data"), json_body=kw.get("json"),
+                             verify=kw.get("verify"))
+
+    def put(self, url, **kw):
+        return self._request("PUT", url, headers=kw.get("headers"),
+                             data=kw.get("data"), json_body=kw.get("json"),
+                             verify=kw.get("verify"))
+
+    def patch(self, url, **kw):
+        return self._request("PATCH", url, headers=kw.get("headers"),
+                             data=kw.get("data"), json_body=kw.get("json"),
+                             verify=kw.get("verify"))
+
+    def delete(self, url, **kw):
+        return self._request("DELETE", url, headers=kw.get("headers"),
+                             params=kw.get("params"), verify=kw.get("verify"))
+
+
+# Module-level session — mirrors the requests.post / requests.get module-level API
+_session = _CurlSession()
+
+# Keep get_verify_option for any callers that reference it directly, but it now
+# only serves as the trigger for the _get_cacert_arg() print side-effect path.
+def get_verify_option():
+    custom_ca = os.environ.get('CUSTOM_CA_PATH')
+    if custom_ca and os.path.exists(custom_ca):
         return custom_ca
-    # Always validate certificates using system CA bundle
     return True
 
 # Constants
@@ -41,11 +155,25 @@ HR_EMPLOYMENT_NAMESPACE = "com.example.hr.portal.1"
 _DEBUG = False
 
 
-def _debug_dump(method: str, url: str, body: Any) -> None:
+def _debug_dump(method: str, url: str, body: Any, headers: dict = None) -> None:
     """Print a formatted request or response body when debug mode is active."""
     if _DEBUG:
         print(f"  [debug] {method} {url}")
-        print(json.dumps(body, indent=2))
+        if headers:
+            # Redact the token value but show the type so we can verify it is present
+            for k, v in headers.items():
+                if k.lower() == 'authorization':
+                    parts = v.split(' ', 1)
+                    redacted = f"{parts[0]} <{len(parts[1])} chars>" if len(parts) == 2 else '<redacted>'
+                    print(f"  [debug] header {k}: {redacted}")
+                else:
+                    print(f"  [debug] header {k}: {v}")
+        if body is not None:
+            print(json.dumps(body, indent=2))
+
+def _with_suffix(name: str, suffix: str) -> str:
+    """Return 'name (suffix)' when suffix is non-empty, else name unchanged."""
+    return f"{name} ({suffix})" if suffix else name
 
 INSTRUCTIONS = """This script is used to create the .env file for the
 demo environment when the verifiable credentials environment is running
@@ -89,7 +217,7 @@ def get_access_token(token_endpoint, client_id, client_secret):
         'Content-Type': 'application/x-www-form-urlencoded'
     }
     
-    response = requests.post(token_endpoint, headers=headers, data=data, verify=get_verify_option())
+    response = _session.post(token_endpoint, headers=headers, data=data, verify=get_verify_option())
     
     if response.status_code != 200:
         print(f"Error getting access token: {response.text}")
@@ -135,7 +263,8 @@ def build_display_entry(display_name, app_host, public_logo_path, local_logo_fil
 
     return display_entry
 
-def create_agent(agency_url, access_token, agent_id, agent_name, is_did_on_ledger, agent_type):
+def create_agent(agency_url, access_token, agent_id, agent_name, is_did_on_ledger, agent_type,
+                 saas_auth_provider=None, default_client_id=None):
     """
     Create an agent.
     
@@ -146,6 +275,8 @@ def create_agent(agency_url, access_token, agent_id, agent_name, is_did_on_ledge
         agent_name: Agent name
         is_did_on_ledger: Boolean indicating if DID is on ledger
         agent_type: Type of agent (issuer or verifier)
+        saas_auth_provider: Default authorization provider ID for issuer profiles (on-prem only)
+        default_client_id: Default client ID for issuer profiles (--saas-only only)
         
     Returns:
         Agent data as dictionary
@@ -166,6 +297,8 @@ def create_agent(agency_url, access_token, agent_id, agent_name, is_did_on_ledge
         'agent_type': agent_type,
         'did_method': 'did:web'
     }
+
+    project_name = os.environ.get('PROJECT_NAME', 'local')
 
     if agent_type == "verifier":
         # For verifier, add profile with logo and 'verifier' attribute
@@ -195,43 +328,61 @@ def create_agent(agency_url, access_token, agent_id, agent_name, is_did_on_ledge
                 }
             },
             'display': [
-                build_display_entry('Smart Money Bank', bank_host, '/logo.png', logo_file_path)
+                build_display_entry(_with_suffix('Smart Money Bank', project_name), bank_host, '/logo.png', logo_file_path)
             ]
         }
 
     elif agent_type == "issuer":
         # For issuer, add profile with logo
-        issuer_display_name = 'Department of Motor Vehicles'
+        issuer_display_name = _with_suffix('Department of Motor Vehicles', project_name)
         issuer_host = os.environ.get('DMV_HOST', '')
         issuer_logo_path = '/logo.png'
         issuer_logo_file = 'dmv-app/public/logo.png'
 
-        if agent_name == HR_AGENT_NAME:
-            issuer_display_name = 'HR Portal Credential Services'
+        if agent_name.startswith(HR_AGENT_NAME):
+            issuer_display_name = _with_suffix('HR Portal Credential Services', project_name)
             issuer_host = os.environ.get('HR_HOST', '')
             issuer_logo_path = '/logo.svg'
             issuer_logo_file = 'hr-portal/public/logo.svg'
 
+        issuer_profile = {
+            'root_of_trust': {
+                'system_generated': {}
+            }
+        }
+        if saas_auth_provider:
+            issuer_profile['default_authorization_provider'] = saas_auth_provider
+        if default_client_id:
+            issuer_profile['default_client_id'] = default_client_id
+
         agent_data['profile'] = {
             'display': [
                 build_display_entry(issuer_display_name, issuer_host, issuer_logo_path, issuer_logo_file)
-            ]
+            ],
+            'issuer': issuer_profile,
         }
 
-    response = requests.post(
-        f"{agency_url}/v1.0/diagency/agents?includepass=true",
+    post_url = f"{agency_url}/v1.0/diagency/agents?includepass=true"
+    _debug_dump("POST request →", post_url, agent_data, headers=headers)
+    response = _session.post(
+        post_url,
         headers=headers,
         json=agent_data,
         verify=get_verify_option()
     )
+    try:
+        resp_body = response.json()
+    except Exception:
+        resp_body = response.text
+    _debug_dump(f"POST response ← {response.status_code}", post_url, resp_body)
 
     if response.status_code not in [200, 201]:
         print(f"Error creating agent: {response.text}")
         return None
 
-    return response.json()
+    return resp_body
 
-def build_dmv_credential_configuration(agency_url):
+def build_dmv_credential_configuration(agency_url, suffix=''):
     """
     Build the credential_configurations POST payload for the DMV Driver's License.
 
@@ -245,7 +396,7 @@ def build_dmv_credential_configuration(agency_url):
         "template_id": DMV_DOCUMENT_TYPE,
         "display": [
             {
-                "name": "Mobile Driver's License",
+                "name": _with_suffix("Mobile Driver's License", suffix),
                 "description": "An ISO/IEC 18013-5 compliant mobile driver's license (mDL).",
                 "locale": "en"
             }
@@ -265,8 +416,8 @@ def build_dmv_schema_overrides(app_host):
                     build_display_entry(
                         "Mobile Driver's License",
                         app_host,
-                        '/logo.svg',
-                        'dmv-app/public/logo.svg',
+                        '/logo.png',
+                        'dmv-app/public/logo.png',
                         background_color='#BB162D',
                         text_color='#FFFFFF'
                     )
@@ -278,7 +429,7 @@ def build_dmv_schema_overrides(app_host):
 
 
 
-def build_hr_credential_configuration(agency_url):
+def build_hr_credential_configuration(agency_url, suffix=''):
     """
     Build the credential_configurations POST payload for the HR Proof of Employment credential.
 
@@ -294,7 +445,7 @@ def build_hr_credential_configuration(agency_url):
     return {
         "display": [
             {
-                "name": "Proof of Employment and Income",
+                "name": _with_suffix("Proof of Employment and Income", suffix),
                 "description": "An ISO/IEC 18013-5 formatted Proof of Employment and Income.",
                 "locale": "en"
             }
@@ -580,7 +731,7 @@ def create_credential_configuration(agency_url, access_token, config_data, defin
 
     # Step 1 — create in draft state
     _debug_dump("POST request →", post_url, config_data)
-    response = requests.post(
+    response = _session.post(
         post_url,
         headers=headers,
         json=config_data,
@@ -616,7 +767,7 @@ def create_credential_configuration(agency_url, access_token, config_data, defin
     if schema_overrides and isinstance(put_payload.get("schema"), dict):
         _deep_update(put_payload["schema"], schema_overrides)
     _debug_dump("PUT request →", put_url, put_payload)
-    put_response = requests.put(
+    put_response = _session.put(
         put_url,
         headers=headers,
         json=put_payload,
@@ -646,13 +797,14 @@ def create_credential_configuration(agency_url, access_token, config_data, defin
     return created_definition_ids[0], schema_id
 
 
-def create_oid4vp_exchange_template(agency_url, access_token):
+def create_oid4vp_exchange_template(agency_url, access_token, suffix=''):
     """
     Create exchange template.
     
     Args:
         agency_url: Agency URL
         access_token: Access token for authentication
+        suffix: Optional suffix to append to the template name
         
     Returns:
         Template ID
@@ -664,7 +816,7 @@ def create_oid4vp_exchange_template(agency_url, access_token):
     }
     
     template_data = {
-        "name": "Identity Verification",
+        "name": _with_suffix("Identity Verification", suffix),
         "description": "Request for identity verification using mobile drivers license",
         "exchange_template": {
             "client_id_prefix": "x509_hash",
@@ -710,7 +862,7 @@ def create_oid4vp_exchange_template(agency_url, access_token):
         }
     }
     
-    response = requests.post(
+    response = _session.post(
         f"{agency_url}/v1.0/oidvc/vp/exchange_templates",
         headers=headers,
         json=template_data,
@@ -723,13 +875,14 @@ def create_oid4vp_exchange_template(agency_url, access_token):
         
     return response.json().get('id')
 
-def create_hr_oid4vp_exchange_template(agency_url, access_token):
+def create_hr_oid4vp_exchange_template(agency_url, access_token, suffix=''):
     """
     Create HR employment verification exchange template.
     
     Args:
         agency_url: Agency URL
         access_token: Access token for authentication
+        suffix: Optional suffix to append to the template name
         
     Returns:
         Template ID
@@ -741,7 +894,7 @@ def create_hr_oid4vp_exchange_template(agency_url, access_token):
     }
     
     template_data = {
-        "name": "HR Employment Verification",
+        "name": _with_suffix("HR Employment Verification", suffix),
         "description": "Request first name, surname and salary from proof of employment credential",
         "exchange_template": {
             "client_id_prefix": "x509_hash",
@@ -772,7 +925,7 @@ def create_hr_oid4vp_exchange_template(agency_url, access_token):
         }
     }
     
-    response = requests.post(
+    response = _session.post(
         f"{agency_url}/v1.0/oidvc/vp/exchange_templates",
         headers=headers,
         json=template_data,
@@ -793,24 +946,31 @@ def create_isvdc_issuer_vical_url(vicalBaseUrl, issuer_agent_id) -> str:
     return f'{vicalBaseUrl}/v1.0/diagency/trust/anchor/{issuer_agent_id}/vical'
 
 
-def create_trusted_authority(agency_url, access_token, vicalUrl) -> None:
+def create_trusted_authority(agency_url, access_token, vicalUrl, suffix='', issuer_label='') -> None:
     """
     Create trusted authority.
-    
+
     Args:
-        agency_url: Agency URL
-        access_token: Access token for authentication
-        vicalUrl: VICAL that contains issuer trust anchor cert)
-        
+        agency_url:    Agency URL
+        access_token:  Access token for authentication
+        vicalUrl:      VICAL URL containing the issuer trust anchor cert
+        suffix:        Optional deployment suffix appended to the registry name
+        issuer_label:  Short issuer identifier included in the registry name
+                       (e.g. 'DMV organisations', 'HR organisations')
     """
     headers = {
         'Content-Type': 'application/json',
         'Accept': 'application/json',
         'Authorization': f'Bearer {access_token}'
     }
-    
+
+    if issuer_label:
+        base_name = f"Association of {issuer_label} VICAL"
+    else:
+        base_name = "Demo Vical"
+
     reg_payload = {
-        "name": "string",
+        "name": _with_suffix(base_name, suffix),
         "activated": True,
         "endpoint": vicalUrl,
         "registryType": "vical",
@@ -819,36 +979,178 @@ def create_trusted_authority(agency_url, access_token, vicalUrl) -> None:
 
     # Create a reference to a remote registry
     dc_remote_reg_url = f"{agency_url}/v1.0/diagency/trust/remote_providers/registries"
-    response = requests.post(
+    response = _session.post(
         url=dc_remote_reg_url,
         headers=headers,
         json=reg_payload,
         verify=get_verify_option()
     )
-    
+
     if response.status_code not in [200, 201]:
         print(f"Error creating trust registry: {response.text}")
         return None
 
-    reg_resp = response.json()
-    print(f"Successfully created trust registry: {reg_resp}")
+    reg_create_resp = response.json()
+    print(f"Successfully created trust registry: {reg_create_resp}")
 
-    # Now pull the remote registry data
-    dc_remote_reg_fetch_url = f"{dc_remote_reg_url}/{reg_resp.get('id')}/fetch"
+    # Trigger the dc-agency to proactively pull and cache the VICAL data.
+    # Use Accept-only headers — no Content-Type, since there is no request body.
+    # Sending Content-Type: application/json with an empty body triggers a 400
+    # from Akamai's WAF.
+    # NOTE: On ISV SaaS deployments the dc-agency makes this outbound call to its
+    # own public Akamai-fronted hostname, which Akamai also blocks as a
+    # self-referential request.  The registry is still registered; the fetch
+    # failure is logged as a warning.
+    fetch_headers = {
+        'Authorization': headers['Authorization'],
+        # 'Content-Length': 0
+    }
+    dc_remote_reg_fetch_url = f"{dc_remote_reg_url}/{reg_create_resp.get('id')}/fetch"
     print(f"Fetching VICAL data from {dc_remote_reg_fetch_url}")
-    response = requests.post(
+    response = _session.post(
         url=dc_remote_reg_fetch_url,
-        headers=headers,
+        headers=fetch_headers,
+        json={},
         verify=get_verify_option()
     )
 
     if response.status_code not in [200, 201]:
-        print(f"Error fetch data from remote registry: {response.text}")
-        return None
+        print(f"Warning: could not pre-fetch VICAL data ({response.status_code}): "
+              f"{response.text[:200]}")
+    else:
+        reg_resp = response.json()
+        print(f"Successfully fetched registry data: {reg_resp}")
 
-    reg_resp = response.json()
-    print(f"Successfully fetched registry data: {reg_resp}")
+    # Return the registry dict from the create step so callers can log the id.
+    return reg_create_resp
 
+def configure_bank_aki_trust(agency_url, access_token, bank_agent_id, registry_ids) -> bool:
+
+    headers = {
+        'Content-Type': 'application/json',
+        'Accept': 'application/json',
+        'Authorization': f"Bearer {access_token}"
+    }
+
+    agent_url = f"{agency_url}/v1.0/diagency/agents/{bank_agent_id}"
+
+    # Read the current agent profile
+    get_resp = _session.get(agent_url, headers=headers, verify=get_verify_option())
+    if get_resp.status_code != 200:
+        print(f"Error reading bank agent profile: {get_resp.text}")
+        return False
+
+    profile = get_resp.json().get('profile', {})
+
+    # Navigate to trust_registries_to_use, creating intermediate dicts if absent
+    trust_cfg = (
+        profile
+        .setdefault('verifier', {})
+        .setdefault('default_exchange_template', {})
+        .setdefault('trust_registries_to_use', {})
+    )
+    trust_cfg['trusted_authority_types'] = ['aki']
+    trust_cfg['issuer_registries'] = registry_ids
+
+    # Write the patched profile back
+    put_resp = _session.put(
+        agent_url,
+        headers=headers,
+        json={'profile': profile},
+        verify=get_verify_option()
+    )
+    if put_resp.status_code not in [200, 201]:
+        print(f"Error updating bank agent profile for AKI trust: {put_resp.text}")
+        return False
+
+    print(f"Configured AKI trust on bank agent {bank_agent_id} with registries: {registry_ids}")
+    return True
+
+
+
+
+def _ensure_saas_introspection_provider(agency_url: str, admin_access_token: str,
+                                         saas_base_url: str,
+                                         known_providers: set) -> str:
+    """
+    Ensure a 'local' (JWKS-based) auth introspection provider exists on the
+    dc-agency for the given SaaS tenant.
+
+    Idempotent: if a provider derived from this tenant's hostname already exists
+    (either from a previous API call in this run, tracked via known_providers, or
+    already present on the server) it is reused without a second POST.
+
+    Returns the provider name so the caller can set it on an agent profile.
+    """
+    tenant_host = urllib.parse.urlparse(saas_base_url).hostname or saas_base_url
+    provider_name = f"isv-saas-{tenant_host}"
+
+    if provider_name in known_providers:
+        return provider_name
+
+    headers = {
+        'Accept': 'application/json',
+        'Content-Type': 'application/json',
+        'Authorization': f'Bearer {admin_access_token}',
+    }
+    providers_url = f"{agency_url}/v1.0/diagency/auth_introspection_config/providers"
+
+    # Check whether this provider already exists on the server.
+    # If it does, verify the jwks_sub_path is correct; if it was registered with
+    # the wrong path (e.g. '/publickeys' from an earlier deployment), delete it
+    # so it gets recreated below with the correct '/jwks' path.
+    list_resp = _session.get(providers_url, headers=headers, verify=get_verify_option())
+    if list_resp.status_code == 200:
+        try:
+            body = list_resp.json()
+            existing = body if isinstance(body, list) else body.get("providers", [])
+            for p in existing:
+                if p.get("name") == provider_name:
+                    stored_path = (p.get("local") or {}).get("jwks_sub_path", "")
+                    if stored_path == "/jwks":
+                        print(f"Auth introspection provider '{provider_name}' already exists — reusing.")
+                        known_providers.add(provider_name)
+                        return provider_name
+                    # Stale provider with wrong JWKS path — delete so we recreate it.
+                    provider_id = p.get("id", "")
+                    print(f"Auth introspection provider '{provider_name}' has stale "
+                          f"jwks_sub_path '{stored_path}' — deleting and recreating.")
+                    del_url = f"{providers_url}/{provider_id}"
+                    _session.delete(del_url, headers=headers, verify=get_verify_option())
+                    break
+        except Exception:
+            pass
+
+    provider_payload = {
+        "name": provider_name,
+        "endpoint": f"{saas_base_url}/oauth2",
+        "type": "local",
+        "local": {
+            "jwks_sub_path": "/jwks",
+        },
+        "oid4vci": {},
+        "claims": [
+            {"name": "iss", "value": f"{saas_base_url}/oauth2"},
+        ],
+        "activated": True,
+    }
+    _debug_dump("POST auth introspection provider →", providers_url, provider_payload, headers=headers)
+    create_resp = _session.post(providers_url, headers=headers, json=provider_payload,
+                                verify=get_verify_option())
+    try:
+        create_body = create_resp.json()
+    except Exception:
+        create_body = create_resp.text
+    _debug_dump(f"POST auth introspection provider ← {create_resp.status_code}",
+                providers_url, create_body)
+    if create_resp.status_code not in (200, 201):
+        raise RuntimeError(
+            f"Failed to create auth introspection provider '{provider_name}' "
+            f"({create_resp.status_code}): {create_resp.text}"
+        )
+    print(f"Created auth introspection provider '{provider_name}'.")
+    known_providers.add(provider_name)
+    return provider_name
 
 
 def main():
@@ -866,8 +1168,7 @@ def main():
         print("Error: AGENCY_URL and OIDC_TOKEN_ENDPOINT environment variables must be provided.")
         sys.exit(1)
 
-    from urllib.parse import urlparse
-    token_endpoint_host = urlparse(oidc_token_endpoint).hostname
+    token_endpoint_host = urllib.parse.urlparse(oidc_token_endpoint).hostname
     if token_endpoint_host and token_endpoint_host not in ('localhost', '127.0.0.1', 'iviadcgw'):
         dmv_extra_redirect_uris.append(f"https://{token_endpoint_host}/pkmsoidc")
         
@@ -882,12 +1183,59 @@ def main():
         print("Error> failed to obtain an access token.")
         sys.exit(1)
     
+    project_name = os.environ.get('PROJECT_NAME', 'local')
+    dmv_agent_name = f"{DMV_AGENT_NAME}_{project_name}"
+    bank_agent_name = f"{BANK_AGENT_NAME}_{project_name}"
+    hr_agent_name = f"{HR_AGENT_NAME}_{project_name}"
+
+    # Read Verify tenant URLs early — needed to register auth introspection
+    # providers before agent creation.  Full bootstrap credential validation
+    # happens later in the provisioning block.
+    _dmv_verify_base_url_early = os.environ.get('DMV_IBM_VERIFY_BASE_URL', '')
+    _hr_verify_base_url_early  = os.environ.get('HR_IBM_VERIFY_BASE_URL', '')
+
+    # For on-prem deployments (local or OpenShift without --saas-only), register
+    # the SaaS auth introspection providers now so we can embed them in each
+    # issuer agent at creation time.  In --saas-only mode the SaaS-hosted
+    # dc-agency manages its own provider configuration so we leave these as None.
+    # The SAAS_ONLY env var is set explicitly by the deploy scripts; it is NOT
+    # derived from the agency URL because on OpenShift the URL is a real hostname
+    # (not localhost) even when running our own dc-agency.
+    _is_onprem_local = (os.environ.get('SAAS_ONLY', 'false').lower() != 'true')
+    _known_providers: set = set()
+    _dmv_auth_provider = None
+    _hr_auth_provider  = None
+    if _is_onprem_local:
+        if not _dmv_verify_base_url_early or not _hr_verify_base_url_early:
+            print("Error> DMV_IBM_VERIFY_BASE_URL and HR_IBM_VERIFY_BASE_URL must be set "
+                  "for on-prem local deployments.")
+            sys.exit(1)
+        print("Registering SaaS auth introspection providers on local dc-agency...")
+        try:
+            _dmv_auth_provider = _ensure_saas_introspection_provider(
+                agency_url, admin_access_token, _dmv_verify_base_url_early, _known_providers
+            )
+            _hr_auth_provider = _ensure_saas_introspection_provider(
+                agency_url, admin_access_token, _hr_verify_base_url_early, _known_providers
+            )
+        except RuntimeError as exc:
+            print(f"Error> failed to register SaaS auth introspection provider: {exc}")
+            sys.exit(1)
+
+    # Only --saas-only deployments set a default client ID on issuer profiles.
+    # Reuse the wallet client ID pinned in verify_setup (the same value later
+    # written to OID4VCI_WALLET_CLIENT_ID in the app .env files).
+    import verify_setup as vs
+    _issuer_default_client_id = None if _is_onprem_local else vs._WALLET_CLIENT_ID
+
     # Create DMV issuer agent
-    dmv_agent = create_agent(agency_url, admin_access_token, "", DMV_AGENT_NAME, False, "issuer")
+    dmv_agent = create_agent(agency_url, admin_access_token, "", dmv_agent_name, False, "issuer",
+                             saas_auth_provider=_dmv_auth_provider,
+                             default_client_id=_issuer_default_client_id)
     if dmv_agent is None:
         print("Error> failed to create DMV agent.")
         sys.exit(1)
-        
+
     dmv_agent_id = dmv_agent.get('id')
     dmv_agent_client_id = dmv_agent.get('client_id') or dmv_agent_id
     dmv_agent_password = dmv_agent.get('client_secret')
@@ -895,7 +1243,9 @@ def main():
     # dmv_agent_iaca_root_cert = dmv_agent.get('profile', {}).get('issuer', {}).get('root_of_trust', {}).get('x5c', {}).get('certificate')
 
     # Create HR issuer agent
-    hr_agent = create_agent(agency_url, admin_access_token, "", HR_AGENT_NAME, False, "issuer")
+    hr_agent = create_agent(agency_url, admin_access_token, "", hr_agent_name, False, "issuer",
+                            saas_auth_provider=_hr_auth_provider,
+                            default_client_id=_issuer_default_client_id)
     if hr_agent is None:
         print("Error> failed to create HR agent.")
         sys.exit(1)
@@ -906,7 +1256,7 @@ def main():
     hr_agent_did = hr_agent.get('did')
     
     # Create Bank agent
-    bank_agent = create_agent(agency_url, admin_access_token, "", BANK_AGENT_NAME, False, "verifier")
+    bank_agent = create_agent(agency_url, admin_access_token, "", bank_agent_name, False, "verifier")
     if bank_agent is None:
         print("Error> failed to create Bank agent.")
         sys.exit(1)
@@ -941,7 +1291,7 @@ def main():
     credential_definition_id, schema_id = create_credential_configuration(
         agency_url,
         dmv_access_token,
-        build_dmv_credential_configuration(agency_url),
+        build_dmv_credential_configuration(agency_url, suffix=project_name),
         definition_overrides={"key_proof_types": {"jwt": ["ES256"]}},
         schema_overrides=build_dmv_schema_overrides(os.environ.get('DMV_HOST', ''))
     )
@@ -955,7 +1305,7 @@ def main():
     hr_credential_definition_id, hr_schema_id = create_credential_configuration(
         agency_url,
         hr_access_token,
-        build_hr_credential_configuration(agency_url)
+        build_hr_credential_configuration(agency_url, suffix=project_name)
     )
     if not hr_credential_definition_id:
         print("Error> failed to create HR credential configuration.")
@@ -964,7 +1314,7 @@ def main():
     
     # Create exchange template
     print("Creating exchange template...")
-    template_id = create_oid4vp_exchange_template(agency_url, bank_access_token)
+    template_id = create_oid4vp_exchange_template(agency_url, bank_access_token, suffix=project_name)
     if not template_id:
         print("Error> failed to create exchange template.")
         sys.exit(1)
@@ -972,7 +1322,7 @@ def main():
 
     # Create HR exchange template
     print("Creating HR exchange template...")
-    hr_template_id = create_hr_oid4vp_exchange_template(agency_url, bank_access_token)
+    hr_template_id = create_hr_oid4vp_exchange_template(agency_url, bank_access_token, suffix=project_name)
     if not hr_template_id:
         print("Error> failed to create HR exchange template.")
         sys.exit(1)
@@ -981,21 +1331,29 @@ def main():
     # Add issuers to the verifiers trusted authorities list
     print("Adding DMV issuer to the verifiers trusted authorities...")
     dmv_issuer_vical_url: str = create_isvdc_issuer_vical_url(vical_base_url, dmv_agent_id)
-    dmv_issuing_authority = create_trusted_authority(agency_url, admin_access_token, dmv_issuer_vical_url)
+    dmv_issuing_authority = create_trusted_authority(agency_url, admin_access_token, dmv_issuer_vical_url, suffix=project_name, issuer_label='DMV organisations')
     dmv_issuing_authority_id = dmv_issuing_authority.get('id') if dmv_issuing_authority else None
     print(f"Created trusted DMV issuing authority with ID: {dmv_issuing_authority_id}")
 
     print("Adding HR issuer to the verifiers trusted authorities...")
     hr_issuer_vical_url: str = create_isvdc_issuer_vical_url(vical_base_url, hr_agent_id)
-    hr_issuing_authority = create_trusted_authority(agency_url, admin_access_token, hr_issuer_vical_url)
+    hr_issuing_authority = create_trusted_authority(agency_url, admin_access_token, hr_issuer_vical_url, suffix=project_name, issuer_label='HR organisations')
     hr_issuing_authority_id = hr_issuing_authority.get('id') if hr_issuing_authority else None
     print(f"Created trusted HR issuing authority with ID: {hr_issuing_authority_id}")
+
+    # Configure AKI-based trusted issuer validation on the bank verifier
+    registry_ids = [r for r in [dmv_issuing_authority_id, hr_issuing_authority_id] if r]
+    if registry_ids:
+        print("Configuring bank verifier for AKI-based trusted issuer validation...")
+        if not configure_bank_aki_trust(agency_url, admin_access_token, bank_agent_id, registry_ids):
+            print("Warning - failed to configure AKI trust on bank agent. Continuing without AKI validation.")
+    else:
+        print("Warning - no trust registry IDs available, skipping AKI configuration")
     
     # Get application URLs from environment variables (required)
     dmv_app_url = os.environ.get('DMV_HOST')
     bank_app_url = os.environ.get('BANK_HOST')
     hr_app_url = os.environ.get('HR_HOST')
-    project_name = os.environ.get('PROJECT_NAME', 'local')
 
     is_app_prod_deploy: bool = os.environ.get('IS_APP_PROD_DEPLOY') == 'true'
     # All deployments (local and OpenShift) serve over HTTPS, so NODE_ENV must
@@ -1043,8 +1401,6 @@ def main():
         sys.exit(1)
 
     # ── Provision IBM Verify objects for all three apps ───────────────────────
-    import verify_setup as vs
-
     app_name_label = project_name or "local"
     verify_creds_file = os.environ.get('VERIFY_CREDS_FILE', '')
 
@@ -1053,8 +1409,7 @@ def main():
     # for OpenShift they are https://<hostname>.
     def _rp_info(app_url: str) -> tuple:
         """Return (rp_hostname, rp_origin) for a given app URL."""
-        from urllib.parse import urlparse
-        parsed = urlparse(app_url)
+        parsed = urllib.parse.urlparse(app_url)
         hostname = parsed.hostname  # no port
         origin = f"{parsed.scheme}://{parsed.hostname}"
         if parsed.port and not (parsed.scheme == "https" and parsed.port == 443):
@@ -1085,6 +1440,16 @@ def main():
         dmv_creds = verify_creds['dmv']
         hr_creds = verify_creds['hr']
         bank_creds = verify_creds['bank']
+        # Provision (or locate) the per-project wallet app even in the pre-provisioned path.
+        print("Ensuring OID4VCI wallet application exists in IBM Verify...")
+        try:
+            _dmv_wallet_token = vs.get_access_token(
+                dmv_verify_base_url, dmv_bootstrap_client_id, dmv_bootstrap_client_secret
+            )
+            oid4vci_wallet_client_id = vs.provision_wallet_app(dmv_verify_base_url, _dmv_wallet_token)
+        except RuntimeError as exc:
+            print(f"Error: IBM Verify wallet app provisioning failed: {exc}")
+            sys.exit(1)
     else:
         print("Provisioning IBM Verify objects (teardown then provision)...")
         try:
@@ -1191,6 +1556,15 @@ def main():
                 dmv_creds["fido2_rp_uuid"]  = _unified_dmv_rp_uuid
                 hr_creds["fido2_rp_uuid"]   = _unified_dmv_rp_uuid
                 bank_creds["fido2_rp_uuid"] = _unified_bank_rp_uuid
+
+            # Provision the shared OID4VCI wallet application in the DMV tenant.
+            # This is idempotent — skipped if it already exists.
+            # Done inside the provisioning block so it shares the bootstrap token.
+            print("Ensuring OID4VCI wallet application exists in IBM Verify...")
+            _dmv_wallet_token = vs.get_access_token(
+                dmv_verify_base_url, dmv_bootstrap_client_id, dmv_bootstrap_client_secret
+            )
+            oid4vci_wallet_client_id = vs.provision_wallet_app(dmv_verify_base_url, _dmv_wallet_token)
 
         except RuntimeError as exc:
             print(f"Error: IBM Verify provisioning failed: {exc}")
@@ -1301,6 +1675,9 @@ REACT_APP_EXCHANGE_TEMPLATE_ID={template_id}
 HR_EXCHANGE_TEMPLATE_ID={hr_template_id}
 REACT_APP_HR_EXCHANGE_TEMPLATE_ID={hr_template_id}
 
+# OID4VCI wallet application (pinned client ID, verified against IBM Verify at setup time)
+OID4VCI_WALLET_CLIENT_ID={oid4vci_wallet_client_id}
+
 """
     
     # Write the combined .env file (retained for backwards compatibility)
@@ -1344,6 +1721,9 @@ IBM_VERIFY_CLIENT_SECRET={bank_creds["api_client_secret"]}
 IBM_VERIFY_BANK_USERS_GROUP={bank_creds["bank_group_name"]}
 IBM_VERIFY_FIDO2_RELYING_PARTY_ID={bank_creds["fido2_rp_uuid"]}
 PROJECT_NAME={project_name}
+
+# OID4VCI wallet application (pinned client ID, verified against IBM Verify at setup time)
+OID4VCI_WALLET_CLIENT_ID={oid4vci_wallet_client_id}
 """
 
     dmv_env_content = f"""# Account and token endpoints
@@ -1382,6 +1762,9 @@ IBM_VERIFY_CLIENT_ID={dmv_creds["api_client_id"]}
 IBM_VERIFY_CLIENT_SECRET={dmv_creds["api_client_secret"]}
 IBM_VERIFY_BANK_USERS_GROUP=
 IBM_VERIFY_FIDO2_RELYING_PARTY_ID={dmv_creds["fido2_rp_uuid"]}
+
+# OID4VCI wallet application (pinned client ID, verified against IBM Verify at setup time)
+OID4VCI_WALLET_CLIENT_ID={oid4vci_wallet_client_id}
 """
 
     hr_env_content = f"""# Account and token endpoints
@@ -1419,6 +1802,9 @@ IBM_VERIFY_CLIENT_ID={hr_creds["api_client_id"]}
 IBM_VERIFY_CLIENT_SECRET={hr_creds["api_client_secret"]}
 IBM_VERIFY_BANK_USERS_GROUP=
 IBM_VERIFY_FIDO2_RELYING_PARTY_ID={hr_creds["fido2_rp_uuid"]}
+
+# OID4VCI wallet application (pinned client ID, verified against IBM Verify at setup time)
+OID4VCI_WALLET_CLIENT_ID={oid4vci_wallet_client_id}
 """
 
     with open('.env.bank', 'w') as f:
@@ -1432,5 +1818,179 @@ IBM_VERIFY_FIDO2_RELYING_PARTY_ID={hr_creds["fido2_rp_uuid"]}
 
     print("\n" + open('.env').read())
 
+def _lookup_admin_client(base_url: str, bootstrap_token: str):
+    """
+    Find the diagency-admin API client and return its (client_id, client_secret).
+    Mirrors the shell _get_saas_admin_client logic used during deploy.
+    """
+    admin_client_name = "diagency-admin"
+    headers = {
+        'Accept': 'application/json',
+        'Authorization': f'Bearer {bootstrap_token}',
+    }
+    search_resp = _session.get(
+        f"{base_url}/v1.0/apiclients?search=clientName%20contains%20%22{admin_client_name}%22",
+        headers=headers,
+        verify=get_verify_option(),
+    )
+    if search_resp.status_code != 200:
+        print(f"Error: could not search for admin API client: {search_resp.text[:200]}")
+        sys.exit(1)
+
+    clients = search_resp.json().get('apiClients', [])
+    identifier = clients[0].get('id') if clients else None
+
+    if not identifier:
+        print(f"Error: diagency-admin API client not found on {base_url}.")
+        sys.exit(1)
+
+    detail_resp = _session.get(
+        f"{base_url}/v1.0/apiclients/{identifier}",
+        headers=headers,
+        verify=get_verify_option(),
+    )
+    if detail_resp.status_code != 200:
+        print(f"Error: could not fetch admin API client details: {detail_resp.text[:200]}")
+        sys.exit(1)
+
+    body = detail_resp.json()
+    client_id = body.get('clientId', '')
+    client_secret = body.get('clientSecret', '')
+    if not client_id or not client_secret:
+        print(f"Error: diagency-admin API client is missing clientId/clientSecret.")
+        sys.exit(1)
+
+    return client_id, client_secret
+
+
+def teardown_agents():
+    """Delete the three dc-agency agents created by this script for the current project."""
+    agency_url = os.environ.get('AGENCY_URL')
+    oidc_token_endpoint = os.environ.get('OIDC_TOKEN_ENDPOINT')
+
+    if not agency_url or not oidc_token_endpoint:
+        print("Error: AGENCY_URL and OIDC_TOKEN_ENDPOINT environment variables must be provided.")
+        sys.exit(1)
+
+    admin_name = os.environ.get('ADMIN_NAME', '')
+    admin_password = os.environ.get('ADMIN_PASSWORD', '')
+    # admin_token_endpoint tracks which token endpoint matches the admin credentials.
+    # Pre-set credentials (ADMIN_NAME/ADMIN_PASSWORD) were obtained against
+    # oidc_token_endpoint; re-bootstrapped SaaS credentials authenticate against
+    # the SaaS tenant endpoint, not the local one.
+    admin_token_endpoint = oidc_token_endpoint
+
+    # When admin credentials are not pre-set, re-bootstrap the diagency-admin
+    # API client from IBM Verify using the DMV bootstrap credentials.
+    # This path is taken for SaaS deployments where ADMIN_NAME/ADMIN_PASSWORD
+    # are not exported by the shell.  For on-prem deployments common_functions.sh
+    # passes ADMIN_NAME/ADMIN_PASSWORD explicitly so this branch is never entered.
+    if not admin_name or not admin_password:
+        bootstrap_id = os.environ.get('DMV_IBM_VERIFY_BOOTSTRAP_CLIENT_ID', '')
+        bootstrap_secret = os.environ.get('DMV_IBM_VERIFY_BOOTSTRAP_CLIENT_SECRET', '')
+        bootstrap_base_url = os.environ.get('DMV_IBM_VERIFY_BASE_URL', '')
+        if not (bootstrap_id and bootstrap_secret and bootstrap_base_url):
+            print("Error: ADMIN_NAME/ADMIN_PASSWORD not set and no bootstrap credentials "
+                  "available for agent teardown.")
+            sys.exit(1)
+        print("Admin credentials not set — re-bootstrapping diagency-admin API client...")
+        bootstrap_token_endpoint = f"{bootstrap_base_url}/v1.0/endpoint/default/token"
+        bootstrap_token = get_access_token(bootstrap_token_endpoint, bootstrap_id, bootstrap_secret)
+        if not bootstrap_token:
+            print("Error: failed to obtain bootstrap access token for agent teardown.")
+            sys.exit(1)
+        admin_name, admin_password = _lookup_admin_client(bootstrap_base_url, bootstrap_token)
+        # The re-bootstrapped admin client authenticates against the SaaS tenant,
+        # not OIDC_TOKEN_ENDPOINT which for a local deploy points at a stopped container.
+        admin_token_endpoint = f"{bootstrap_base_url}/oauth2/token"
+
+    print("Getting an access token for agent teardown...")
+    admin_access_token = get_access_token(admin_token_endpoint, admin_name, admin_password)
+    if not admin_access_token:
+        print("Error: failed to obtain an access token for agent teardown.")
+        sys.exit(1)
+
+    project_name = os.environ.get('PROJECT_NAME', 'local')
+    agent_names = [
+        f"{DMV_AGENT_NAME}_{project_name}",
+        f"{BANK_AGENT_NAME}_{project_name}",
+        f"{HR_AGENT_NAME}_{project_name}",
+    ]
+
+    headers = {
+        'Accept': 'application/json',
+        'Authorization': f'Bearer {admin_access_token}',
+    }
+
+    print("Fetching agent list from dc-agency...")
+    response = _session.get(
+        f"{agency_url}/v1.0/diagency/agents",
+        headers=headers,
+        verify=get_verify_option(),
+    )
+    if response.status_code != 200:
+        print(f"Error: could not list agents ({response.status_code}): {response.text[:200]}")
+        sys.exit(1)
+
+    agents = response.json().get('items', [])
+    deleted_any = False
+    for agent_name in agent_names:
+        agent_id = next((a.get('id') for a in agents if a.get('name') == agent_name), None)
+        if agent_id is None:
+            print(f"  [teardown] Agent '{agent_name}' not found — skipping.")
+            continue
+        del_resp = _session.delete(
+            f"{agency_url}/v1.0/diagency/agents/{agent_id}?force=true",
+            headers=headers,
+            verify=get_verify_option(),
+        )
+        if del_resp.status_code in [200, 204]:
+            print(f"  [teardown] Deleted agent '{agent_name}' ({agent_id}).")
+            deleted_any = True
+        else:
+            print(f"  [teardown] WARNING: could not delete agent '{agent_name}' ({agent_id}): {del_resp.text[:200]}")
+
+    if not deleted_any:
+        print("  [teardown] No matching agents found to delete.")
+
+    # Delete trust registries (remote_providers) whose name matches this project.
+    # Each deploy creates one per issuer ("Association of DMV organisations VICAL (local)"
+    # and "Association of HR organisations VICAL (local)").  Also handles the legacy
+    # "Demo Vical (local)" name from earlier deploys so those are cleaned up too.
+    registry_names = {
+        _with_suffix("Association of DMV organisations VICAL", project_name),
+        _with_suffix("Association of HR organisations VICAL", project_name),
+        _with_suffix("Demo Vical", project_name),  # legacy name
+    }
+    print(f"Fetching trust registry list from dc-agency...")
+    reg_list_url = f"{agency_url}/v1.0/diagency/trust/remote_providers/registries"
+    response = _session.get(reg_list_url, headers=headers, verify=get_verify_option())
+    if response.status_code != 200:
+        print(f"  [teardown] WARNING: could not list trust registries ({response.status_code}): {response.text[:200]}")
+    else:
+        registries = response.json() if isinstance(response.json(), list) else response.json().get('items', [])
+        deleted_registries = 0
+        for reg in registries:
+            reg_name = reg.get('name')
+            if reg_name in registry_names:
+                reg_id = reg.get('id')
+                del_resp = _session.delete(
+                    f"{reg_list_url}/{reg_id}",
+                    headers=headers,
+                    verify=get_verify_option(),
+                )
+                if del_resp.status_code in [200, 204]:
+                    print(f"  [teardown] Deleted trust registry '{reg_name}' ({reg_id}).")
+                    deleted_registries += 1
+                else:
+                    print(f"  [teardown] WARNING: could not delete trust registry '{reg_name}' ({reg_id}): {del_resp.text[:200]}")
+        if deleted_registries == 0:
+            print(f"  [teardown] No trust registries matching this project found to delete.")
+
+
 if __name__ == "__main__":
-    main()
+    _DEBUG = '--debug' in sys.argv
+    if '--teardown-agents' in sys.argv:
+        teardown_agents()
+    else:
+        main()

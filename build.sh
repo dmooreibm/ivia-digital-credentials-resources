@@ -18,7 +18,7 @@
 
 # Load shared helper functions
 # shellcheck source=common_functions.sh
-source "$(dirname "$0")/common_functions.sh"
+source "$(dirname "${BASH_SOURCE[0]}")/common_functions.sh"
 
 ###############################################################################
 # Usage.

@@ -38,6 +38,9 @@ const ibmVerifyTokenUrl = process.env.IBM_VERIFY_TOKEN_URL || '';
 const ibmVerifyClientId = process.env.IBM_VERIFY_CLIENT_ID || '';
 const ibmVerifyClientSecret = process.env.IBM_VERIFY_CLIENT_SECRET || '';
 const fido2RelyingPartyId = process.env.IBM_VERIFY_FIDO2_RELYING_PARTY_ID || '';
+// Pinned client ID of the shared OID4VCI wallet application in IBM Verify
+const oid4vciWalletClientId = process.env.OID4VCI_WALLET_CLIENT_ID || 'default_demo_wallet';
+
 
 const dmvAgentClientId = process.env.REACT_APP_DMV_AGENT_CLIENT_ID || '';
 const dmvAgentPassword = process.env.REACT_APP_DMV_AGENT_PASSWORD || '';

@@ -1,21 +1,237 @@
+# Ingress and egress enforcement for the project.
+# No namespace is set so these apply to whichever project is active.
+#
+# Allowed ingress (container ports, not service ports):
+#   router  -> bank-app, dmv-app, hr-portal : 3000
+#   router  -> iviadcgw                     : 8443
+#   iviadc  -> iviadcgw                     : 8443  (dynamic client registration)
+#   iviadcgw -> iviadcop                    : 8436
+#   iviadcgw -> iviadc                      : 9720
+#   iviadc, iviadcop -> iviadcdb            : 5432
+#
+# Everything else inbound to pods in the project is denied.
+#
+# Egress is limited to TCP 443, UDP 53/5353 to the openshift-dns namespace, and
+# the in-project flows above (see the egress policies at the end of this file).
+# These are port-level rules only: NetworkPolicy does not inspect the protocol,
+# so any traffic on an allowed port is permitted.
+---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: dmv-app-allow-verify-and-dns
-  namespace: default
+  name: default-deny-ingress
+spec:
+  podSelector: {}
+  policyTypes:
+  - Ingress
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-router-to-sample-apps
+spec:
+  podSelector:
+    matchExpressions:
+    - key: app
+      operator: In
+      values:
+      - bank-app
+      - dmv-app
+      - hr-portal
+  policyTypes:
+  - Ingress
+  ingress:
+  - from:
+    - namespaceSelector:
+        matchLabels:
+          policy-group.network.openshift.io/ingress: ""
+    ports:
+    - protocol: TCP
+      port: 3000
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-router-and-iviadc-to-gateway
 spec:
   podSelector:
     matchLabels:
-      app: dmv-app
+      app: iviadcgw
+  policyTypes:
+  - Ingress
+  ingress:
+  - from:
+    - namespaceSelector:
+        matchLabels:
+          policy-group.network.openshift.io/ingress: ""
+    - podSelector:
+        matchLabels:
+          app: iviadc
+    ports:
+    - protocol: TCP
+      port: 8443
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-gateway-to-op
+spec:
+  podSelector:
+    matchLabels:
+      app: iviadcop
+  policyTypes:
+  - Ingress
+  ingress:
+  - from:
+    - podSelector:
+        matchLabels:
+          app: iviadcgw
+    ports:
+    - protocol: TCP
+      port: 8436
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-gateway-to-agency
+spec:
+  podSelector:
+    matchLabels:
+      app: iviadc
+  policyTypes:
+  - Ingress
+  ingress:
+  - from:
+    - podSelector:
+        matchLabels:
+          app: iviadcgw
+    ports:
+    - protocol: TCP
+      port: 9720
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-agency-and-op-to-db
+spec:
+  podSelector:
+    matchLabels:
+      app: iviadcdb
+  policyTypes:
+  - Ingress
+  ingress:
+  - from:
+    - podSelector:
+        matchExpressions:
+        - key: app
+          operator: In
+          values:
+          - iviadc
+          - iviadcop
+    ports:
+    - protocol: TCP
+      port: 5432
+---
+# Egress enforcement. Every pod may only open connections to:
+#   TCP 443, any destination
+#       (usually HTTPS, e.g. IBM Verify, the public gateway URL, image registry)
+#   UDP 53 and 5353, pods in the openshift-dns namespace only
+#       (usually DNS. 5353 is needed as well as 53 because the rules are
+#       evaluated after service NAT, and the cluster DNS pods listen on 5353)
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-egress-443-and-dns-ports
+spec:
+  podSelector: {}
   policyTypes:
   - Egress
   egress:
-  # allow cluster DNS
+  - ports:
+    - protocol: TCP
+      port: 443
   - to:
-    - ipBlock:
-        cidr: 172.21.0.10/32
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: openshift-dns
     ports:
     - protocol: UDP
       port: 53
+    - protocol: UDP
+      port: 5353
+---
+# Egress for in-project flows. These ports are not 443, so the source pods need
+# explicit allows in addition to the ingress rules above.
+#   iviadcgw -> iviadcop 8436, iviadc 9720
+#   iviadc   -> iviadcgw 8443, iviadcdb 5432
+#   iviadcop -> iviadcdb 5432
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-egress-gateway-to-backends
+spec:
+  podSelector:
+    matchLabels:
+      app: iviadcgw
+  policyTypes:
+  - Egress
+  egress:
+  - to:
+    - podSelector:
+        matchLabels:
+          app: iviadcop
+    ports:
     - protocol: TCP
-      port: 53
+      port: 8436
+  - to:
+    - podSelector:
+        matchLabels:
+          app: iviadc
+    ports:
+    - protocol: TCP
+      port: 9720
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-egress-agency-to-gateway-and-db
+spec:
+  podSelector:
+    matchLabels:
+      app: iviadc
+  policyTypes:
+  - Egress
+  egress:
+  - to:
+    - podSelector:
+        matchLabels:
+          app: iviadcgw
+    ports:
+    - protocol: TCP
+      port: 8443
+  - to:
+    - podSelector:
+        matchLabels:
+          app: iviadcdb
+    ports:
+    - protocol: TCP
+      port: 5432
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-egress-op-to-db
+spec:
+  podSelector:
+    matchLabels:
+      app: iviadcop
+  policyTypes:
+  - Egress
+  egress:
+  - to:
+    - podSelector:
+        matchLabels:
+          app: iviadcdb
+    ports:
+    - protocol: TCP
+      port: 5432

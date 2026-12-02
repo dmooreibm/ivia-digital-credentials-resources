@@ -27,6 +27,9 @@ const ibmVerifyClientSecret = process.env.IBM_VERIFY_CLIENT_SECRET || '';
 const bankUsersGroupName = process.env.IBM_VERIFY_BANK_USERS_GROUP || '';
 const fido2RelyingPartyId = process.env.IBM_VERIFY_FIDO2_RELYING_PARTY_ID || '';
 const projectName = process.env.PROJECT_NAME || '';
+// Pinned client ID of the shared OID4VCI wallet application in IBM Verify
+const oid4vciWalletClientId = process.env.OID4VCI_WALLET_CLIENT_ID || 'default_demo_wallet';
+
 
 // OIDC Environment Variables
 const w3Root = process.env.REACT_APP_BANK_W3_ROOT || '';

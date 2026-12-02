@@ -74,19 +74,17 @@ Required Parameters:
   --docker-password <pwd>    Docker registry password/API key
 
 Options:
-  --web-apps-only            Deploy only the web apps
-  --dc-agency-only           Deploy only the dc-agency services
   --debug                    Print full IBM Verify app provisioning request/response payloads
+  --saas-only                Deploy/undeploy only the web apps against an ISV SaaS-hosted
+                             dc-agency (no dc-agency is deployed to OpenShift)
 
 Notes:
   - If required parameters are not provided, you will be prompted to enter them interactively
-  - During deployment, you will be prompted for four secrets:
+  - During deployment, you will be prompted for three secrets:
     * Postgres password (for database authentication)
     * Deployment Admin secret (client_id: admin)
     * Tenant0 Admin secret (client_id: 00000000-0000-4000-8000-000000000000)
-    * Tenant1 Admin secret (client_id: 11111111-1111-4111-8111-111111111111)
-  - You will also be prompted to select which tenant (0 or 1) to use for initialization
-  - If any of the four secrets are left blank, a password is automatically generated and used
+  - If any of the three secrets are left blank, a password is automatically generated and used
   - Admin secrets must NOT be 'secret' for security reasons
   - Bootstrap credentials are used once to provision OIDC apps, API clients, and FIDO2 RPs
     in each IBM Verify tenant; the provisioned credentials are written into each app's ConfigMap
@@ -94,6 +92,8 @@ Notes:
   - ⚠️  Bank: users and groups will be created in the bank IBM Verify tenant during deployment
   - Each app's ConfigMap is created separately: oid4vc-config-bank, oid4vc-config-dmv, oid4vc-config-hr
   - On undeploy, the provisioned IBM Verify objects (apps, FIDO2 RPs, bank group) are deleted
+  - With --saas-only, --dmv-verify-base-url is used as the dc-agency base URL; Postgres and
+    admin secrets are not required (no dc-agency is deployed to OpenShift)
 
 Examples:
   $0 build --registry icr.io --registry-namespace myorg/myrepo my-project
@@ -108,10 +108,16 @@ Examples:
       --bank-verify-bootstrap-client-id bk123 --bank-verify-bootstrap-client-secret bksecret \\
       my-project
 
+  # Deploy web apps only against ISV SaaS dc-agency
+  $0 deploy --saas-only --registry icr.io --registry-namespace myorg/myrepo \\
+      --dmv-verify-base-url https://example.verify.ibmcloudsecurity.com \\
+      --dmv-verify-bootstrap-client-id abc123 --dmv-verify-bootstrap-client-secret xyz789 \\
+      --bank-verify-base-url https://example.verify.ibmcloudsecurity.com \\
+      --bank-verify-bootstrap-client-id bk123 --bank-verify-bootstrap-client-secret bksecret \\
+      my-project
+
   # Undeploy services (also tears down IBM Verify objects)
   $0 undeploy my-project
-  $0 undeploy --web-apps-only my-project
-  $0 undeploy --dc-agency-only my-project
 
 Note: <oc-project-name> is mandatory for all commands.
 Note: When deploying both services, dc-agency services are deployed first, followed by web-apps.
@@ -355,73 +361,45 @@ prompt_for_missing_values() {
         # IBM Verify bootstrap credentials (shared logic in common_functions.sh)
         prompt_for_verify_credentials
 
-        # Prompt for Postgres password
-        if [[ -z "$postgres_password" ]]; then
-            read -s -p "Enter Postgres password (leave blank to auto-generate): " postgres_password
-            echo
-        fi
-        if [[ -z "$postgres_password" ]]; then
-            postgres_password=$(uuidgen | tr '[:upper:]' '[:lower:]')
-            echo "Auto-generated Postgres password: $postgres_password"
-        fi
+        if [[ "$saas_only" != true ]]; then
+            # Prompt for Postgres password
+            if [[ -z "$postgres_password" ]]; then
+                read -s -p "Enter Postgres password (leave blank to auto-generate): " postgres_password
+                echo
+            fi
+            if [[ -z "$postgres_password" ]]; then
+                postgres_password=$(uuidgen | tr '[:upper:]' '[:lower:]')
+                echo "Auto-generated Postgres password: $postgres_password"
+            fi
 
-        # Prompt for admin secrets
-        if [[ -z "$deployment_admin_secret" ]]; then
-            read -s -p "Enter secret for Deployment Admin (leave blank to auto-generate, DO NOT USE '${illegal_admin_password}'): " deployment_admin_secret
-            echo
-        fi
-        if [[ -z "$deployment_admin_secret" ]]; then
-            deployment_admin_secret=$(uuidgen | tr '[:upper:]' '[:lower:]')
-            echo "Auto-generated Deployment Admin secret: $deployment_admin_secret"
-        fi
+            # Prompt for admin secrets
+            if [[ -z "$deployment_admin_secret" ]]; then
+                read -s -p "Enter secret for Deployment Admin (leave blank to auto-generate, DO NOT USE '${illegal_admin_password}'): " deployment_admin_secret
+                echo
+            fi
+            if [[ -z "$deployment_admin_secret" ]]; then
+                deployment_admin_secret=$(uuidgen | tr '[:upper:]' '[:lower:]')
+                echo "Auto-generated Deployment Admin secret: $deployment_admin_secret"
+            fi
 
-        if [ "$deployment_admin_secret" == "$illegal_admin_password" ]; then
-            echo "Invalid deployment admin secret. Please do not use '${illegal_admin_password}'."
-            exit 1
-        fi
+            if [ "$deployment_admin_secret" == "$illegal_admin_password" ]; then
+                echo "Invalid deployment admin secret. Please do not use '${illegal_admin_password}'."
+                exit 1
+            fi
 
-        if [[ -z "$tenant0_admin_secret" ]]; then
-            read -s -p "Enter secret for Tenant0 Admin (leave blank to auto-generate, DO NOT USE '${illegal_admin_password}'): " tenant0_admin_secret
-            echo
-        fi
-        if [[ -z "$tenant0_admin_secret" ]]; then
-            tenant0_admin_secret=$(uuidgen | tr '[:upper:]' '[:lower:]')
-            echo "Auto-generated Tenant0 Admin secret: $tenant0_admin_secret"
-        fi
+            if [[ -z "$tenant0_admin_secret" ]]; then
+                read -s -p "Enter secret for Tenant0 Admin (leave blank to auto-generate, DO NOT USE '${illegal_admin_password}'): " tenant0_admin_secret
+                echo
+            fi
+            if [[ -z "$tenant0_admin_secret" ]]; then
+                tenant0_admin_secret=$(uuidgen | tr '[:upper:]' '[:lower:]')
+                echo "Auto-generated Tenant0 Admin secret: $tenant0_admin_secret"
+            fi
 
-        if [ "$tenant0_admin_secret" == "$illegal_admin_password" ]; then
-            echo "Invalid tenant0 admin secret. Please do not use '${illegal_admin_password}'."
-            exit 1
-        fi
-
-        if [[ -z "$tenant1_admin_secret" ]]; then
-            read -s -p "Enter secret for Tenant1 Admin (leave blank to auto-generate, DO NOT USE '${illegal_admin_password}'): " tenant1_admin_secret
-            echo
-        fi
-        if [[ -z "$tenant1_admin_secret" ]]; then
-            tenant1_admin_secret=$(uuidgen | tr '[:upper:]' '[:lower:]')
-            echo "Auto-generated Tenant1 Admin secret: $tenant1_admin_secret"
-        fi
-
-        if [ "$tenant1_admin_secret" == "$illegal_admin_password" ]; then
-            echo "Invalid tenant1 admin secret. Please do not use '${illegal_admin_password}'."
-            exit 1
-        fi
-        
-        # Prompt for which tenant to use
-        if [[ -z "$tenant" ]]; then
-            read -p "Enter tenant to use for initialization (0 or 1, default 0): " tenant
-        fi
-        
-        # Default to tenant 0 if not specified
-        if [[ -z "$tenant" ]]; then
-            tenant="0"
-        fi
-        
-        # Validate tenant value
-        if [[ "$tenant" != "0" && "$tenant" != "1" ]]; then
-            echo "Invalid tenant value. Must be 0 or 1."
-            exit 1
+            if [ "$tenant0_admin_secret" == "$illegal_admin_password" ]; then
+                echo "Invalid tenant0 admin secret. Please do not use '${illegal_admin_password}'."
+                exit 1
+            fi
         fi
         
         # apps_domain is now optional
@@ -561,12 +539,20 @@ deploy_web_apps()
         # Create project if it doesn't exist and switch to it
         create_project_if_not_exists "$project_name" || exit 1
         switch_to_project "$project_name" || exit 1
+
+        # Copy the registry pull secret into the new project so pods can pull images.
+        # (deploy_dc_agency does the same — but the --saas-only path skips dc_agency
+        # entirely, so we must copy it here unconditionally.)
+        kubectl get secret $vc_repo_secret -n "$original_project_name" -o yaml \
+            | sed '/namespace:/d' \
+            | kubectl apply -n "$project_name" -f - \
+            || echo "Warning: could not copy $vc_repo_secret into project $project_name — image pulls may fail."
     else
         suffix=""
     fi
 
-    # Apply the network policy to allow egress traffic to the verify tenant from DMV
-    echo "Applying network policy..."
+    # Apply the ingress network policies for the project
+    echo "Applying network policies..."
     kubectl apply -f ./openshift/network-policy.yaml
 
     # Update the routes with the project name and domain
@@ -597,36 +583,21 @@ deploy_web_apps()
     set -e; DMV_HOST=`get_host $dmv_app_name "DMV_HOST"`; set +e
     set -e; HR_HOST=`get_host $hr_app_name "HR_HOST"`; set +e
 
-    # Get the gateway host for agency URL and token endpoint
-    set -e; GATEWAY_HOST=`get_host $route "GATEWAY_HOST"`; set +e
-    agency_url="https://$GATEWAY_HOST/diagency"
-    oidc_token_endpoint="https://$GATEWAY_HOST/oauth2/token"
-
-    # Run init.py NOW — before waiting for dc-agency pods to be healthy.
-    # IBM Verify provisioning (apps, FIDO2 RPs, group) is a pure SaaS API operation
-    # that does not depend on dc-agency being ready.  dc-agency agent creation does
-    # require the OIDC token endpoint (via the gateway route resolved above), but
-    # not healthy pod readiness.  Running init.py here means:
-    #   - any provisioning failure aborts before we waste time waiting for pods
-    #   - ConfigMaps are ready to mount the moment we deploy the web-app pods
-    echo "Running init.py to initialize the environment..."
-    echo "(This step creates dc-agency agents, provisions IBM Verify objects, and writes ConfigMap env files.)"
-    echo "(Expect several API calls — it may take 30–90 seconds to complete.)"
-
-    # Set ADMIN_NAME and ADMIN_PASSWORD based on selected tenant
-    if [[ "$tenant" == "0" ]]; then
-        admin_name="00000000-0000-4000-8000-000000000000"
-        admin_password="$tenant0_admin_secret"
-    else
-        admin_name="11111111-1111-4111-8111-111111111111"
-        admin_password="$tenant1_admin_secret"
+    # Get the gateway host for agency URL and token endpoint.
+    # For --saas-only, agency_url / oidc_token_endpoint / vical_url are set by
+    # derive_saas_urls() below (along with ADMIN_NAME/ADMIN_PASSWORD) — do not
+    # pre-set them here or they will be overwritten with the wrong values.
+    if [[ "$saas_only" != true ]]; then
+        # On-prem: resolve the gateway route host
+        set -e; GATEWAY_HOST=`get_host $route "GATEWAY_HOST"`; set +e
+        agency_url="https://$GATEWAY_HOST/diagency"
+        oidc_token_endpoint="https://$GATEWAY_HOST/oauth2/token"
     fi
 
-    # OpenShift-only extras are exported into the environment so run_init_py
-    # inherits them automatically via the python3 subprocess.
-    # DMV_HOST / BANK_HOST / HR_HOST are bare hostnames from the route; prefix https://.
-    # Use local variables so re-running deploy_web_apps (or running it after
-    # deploy_dc_agency) never double-prefixes an already-https:// value.
+    # Prefix https:// on the bare route hostnames.  Do this once here so both
+    # verify_preprovision.py and run_init_py receive fully-qualified URLs.
+    # Guard against double-prefixing in case deploy_web_apps is called after
+    # deploy_dc_agency (which already exports these with the prefix).
     local _dmv_host_url _bank_host_url _hr_host_url
     if [[ "$DMV_HOST"  != https://* ]]; then _dmv_host_url="https://$DMV_HOST";   else _dmv_host_url="$DMV_HOST";  fi
     if [[ "$BANK_HOST" != https://* ]]; then _bank_host_url="https://$BANK_HOST"; else _bank_host_url="$BANK_HOST"; fi
@@ -636,9 +607,55 @@ deploy_web_apps()
     export HR_HOST="$_hr_host_url"
     export VERIFY_CREDS_FILE="$(pwd)/.verify-creds.json"
     export PROJECT_NAME="$project_name"
-    export ADMIN_NAME="$admin_name"
-    export ADMIN_PASSWORD="$admin_password"
     export is_app_prod_deploy="true"
+
+    # ── IBM Verify provisioning ───────────────────────────────────────────────
+    # verify_preprovision.py provisions OIDC apps, FIDO2 RPs, and the bank user
+    # group in each IBM Verify tenant and writes the resulting credentials to
+    # VERIFY_CREDS_FILE.  This belongs here (not in deploy_dc_agency) because the
+    # web apps are the consumers of those credentials.  For on-prem deployments
+    # GATEWAY_HOST is passed so the gateway's /pkmsoidc redirect URI is included;
+    # for --saas-only it is left empty.
+    #
+    # Delete any stale VERIFY_CREDS_FILE first — init.py short-circuits all
+    # Verify provisioning when the file already exists, so a leftover file from
+    # a prior deployment would silently skip this step entirely.
+    echo "Provisioning IBM Verify objects (OIDC apps, FIDO2 RPs, bank group)..."
+    rm -f "$(pwd)/.verify-creds.json"
+    GATEWAY_HOST="${GATEWAY_HOST:-}" \
+    DMV_IBM_VERIFY_BASE_URL="$dmv_verify_base_url" \
+    DMV_IBM_VERIFY_BOOTSTRAP_CLIENT_ID="$dmv_verify_bootstrap_client_id" \
+    DMV_IBM_VERIFY_BOOTSTRAP_CLIENT_SECRET="$dmv_verify_bootstrap_client_secret" \
+    HR_IBM_VERIFY_BASE_URL="$hr_verify_base_url" \
+    HR_IBM_VERIFY_BOOTSTRAP_CLIENT_ID="$hr_verify_bootstrap_client_id" \
+    HR_IBM_VERIFY_BOOTSTRAP_CLIENT_SECRET="$hr_verify_bootstrap_client_secret" \
+    BANK_IBM_VERIFY_BASE_URL="$bank_verify_base_url" \
+    BANK_IBM_VERIFY_BOOTSTRAP_CLIENT_ID="$bank_verify_bootstrap_client_id" \
+    BANK_IBM_VERIFY_BOOTSTRAP_CLIENT_SECRET="$bank_verify_bootstrap_client_secret" \
+    VERIFY_SETUP_DEBUG="$verify_setup_debug" \
+    python3 -u verify_preprovision.py || exit 1
+
+    # ── dc-agency agent creation + ConfigMap generation ───────────────────────
+    # init.py creates dc-agency agents (using the OIDC token endpoint resolved
+    # above), loads the Verify credentials written by verify_preprovision.py,
+    # and writes the per-app .env files that become OpenShift ConfigMaps.
+    echo "Running init.py to initialize the environment..."
+    echo "(This step creates dc-agency agents and writes ConfigMap env files.)"
+    echo "(Expect several API calls — it may take 30–90 seconds to complete.)"
+
+    # Resolve agency URLs and ADMIN_NAME / ADMIN_PASSWORD for init.py.
+    # --saas-only: derive_saas_urls() (common_functions.sh) sets agency_url,
+    #   oidc_token_endpoint, vical_url, and ADMIN_NAME/ADMIN_PASSWORD by
+    #   obtaining a bootstrap token and finding/creating the diagency-admin
+    #   ISV API client (which holds the dimanageagency/dimanageagentsany
+    #   entitlements that init.py needs).
+    # On-prem: use the tenant UUID and the secret collected during prompting.
+    if [[ "$saas_only" == true ]]; then
+        derive_saas_urls
+    else
+        export ADMIN_NAME="00000000-0000-4000-8000-000000000000"
+        export ADMIN_PASSWORD="$tenant0_admin_secret"
+    fi
 
     # run_init_py handles log capture, Error> grep, and exit-code checking internally.
     # It will call exit 1 on any failure — no post-call checks needed here.
@@ -647,11 +664,38 @@ deploy_web_apps()
     # Check if per-app .env files were created successfully
     check_env_files_exist
 
-    echo "Creating web-app TLS Secret..."
-    kubectl create secret tls oid4vc-webapps-tls \
-        --cert=./dc-agency/docker/webapps.crt \
-        --key=./dc-agency/docker/webapps.key \
-        --dry-run=client -o yaml | kubectl apply -f -
+    if [[ "$saas_only" != true ]]; then
+        echo "Creating web-app TLS Secret..."
+        kubectl create secret tls oid4vc-webapps-tls \
+            --cert=./dc-agency/docker/webapps.crt \
+            --key=./dc-agency/docker/webapps.key \
+            --dry-run=client -o yaml | kubectl apply -f -
+    else
+        # For --saas-only there is no dc-agency CA to borrow a cert from, so
+        # generate a self-signed certificate and push it as the TLS secret.
+        # The OpenShift route terminates TLS at the edge (re-encrypt/passthrough
+        # is configured in routes.yaml), so this cert only needs to be trusted
+        # by the router — a self-signed cert is sufficient.
+        echo "Creating self-signed web-app TLS Secret for --saas-only deployment..."
+        local _tls_dir
+        _tls_dir=$(mktemp -d /tmp/oid4vc-tls.XXXXXX)
+        openssl req -x509 -nodes -newkey rsa:2048 \
+            -keyout "$_tls_dir/tls.key" \
+            -out    "$_tls_dir/tls.crt" \
+            -days 365 \
+            -subj "/CN=oid4vc-webapps" \
+            > /dev/null 2>&1
+        if [[ $? -ne 0 ]]; then
+            echo "Error: Failed to generate self-signed certificate. Ensure openssl is installed."
+            rm -rf "$_tls_dir"
+            exit 1
+        fi
+        kubectl create secret tls oid4vc-webapps-tls \
+            --cert="$_tls_dir/tls.crt" \
+            --key="$_tls_dir/tls.key" \
+            --dry-run=client -o yaml | kubectl apply -f -
+        rm -rf "$_tls_dir"
+    fi
 
     echo "Creating per-app ConfigMaps..."
     kubectl create configmap $bank_config_map_name --from-env-file=.env.bank --dry-run=client -o yaml | kubectl apply -f -
@@ -660,7 +704,7 @@ deploy_web_apps()
 
     # ConfigMaps are ready — now wait for dc-agency pods before launching web-app pods
     # that depend on them at startup.
-    if [[ "$dc_agency_only" != "true" ]]; then
+    if [[ "$saas_only" != true ]]; then
         echo "Checking if DC agency services are healthy before deploying web-app pods..."
         check_service_health "iviadcop" 12
         local iviadcop_status=$?
@@ -725,6 +769,16 @@ undeploy_web_apps()
     echo "(applications, FIDO2 relying parties, and bank group)."
     prompt_for_undeploy_verify_credentials
 
+    # For SaaS-only deployments, derive agency_url / oidc_token_endpoint and
+    # populate ADMIN_NAME/ADMIN_PASSWORD from the diagency-admin ISV API client
+    # so that teardown_verify_objects can delete the dc-agency agents.
+    # (On deploy this is done by derive_saas_urls inside the deploy path, but
+    # that path is not called on undeploy, so we do it explicitly here — same
+    # pattern as deploy_locally.sh.)
+    if [[ "$saas_only" == true ]]; then
+        derive_saas_urls
+    fi
+
     teardown_verify_objects
     local teardown_exit=$?
     if [[ $teardown_exit -ne 0 ]]; then
@@ -752,9 +806,9 @@ undeploy_web_apps()
     fi
 
     if [[ "$skip_kube" == false ]]; then
-        # Delete the custom network policy
-        echo "Deleting network policy..."
-        kubectl delete -f ./openshift/network-policy.yaml || echo "Network policy not found or could not be deleted."
+        # Delete the network policies
+        echo "Deleting network policies..."
+        kubectl delete -f ./openshift/network-policy.yaml || echo "Network policies not found or could not be deleted."
 
         # Delete the apps
         echo "Deleting bank-app, dmv-app and hr-portal..."
@@ -886,29 +940,6 @@ deploy_dc_agency()
     kubectl apply -f $temp/routes.yaml
     rm -rf $temp/*
 
-    set -e; dmv_route_host=`get_host $dmv_app_name`; set +e
-    set -e; bank_route_host=`get_host $bank_app_name`; set +e
-    set -e; hr_route_host=`get_host $hr_app_name`; set +e
-
-    echo "Pre-provisioning IBM Verify apps for gateway OIDC..."
-    DMV_HOST="https://$dmv_route_host" \
-    BANK_HOST="https://$bank_route_host" \
-    HR_HOST="https://$hr_route_host" \
-    GATEWAY_HOST="$host" \
-    VERIFY_CREDS_FILE="$(pwd)/.verify-creds.json" \
-    DMV_IBM_VERIFY_BASE_URL="$dmv_verify_base_url" \
-    DMV_IBM_VERIFY_BOOTSTRAP_CLIENT_ID="$dmv_verify_bootstrap_client_id" \
-    DMV_IBM_VERIFY_BOOTSTRAP_CLIENT_SECRET="$dmv_verify_bootstrap_client_secret" \
-    HR_IBM_VERIFY_BASE_URL="$hr_verify_base_url" \
-    HR_IBM_VERIFY_BOOTSTRAP_CLIENT_ID="$hr_verify_bootstrap_client_id" \
-    HR_IBM_VERIFY_BOOTSTRAP_CLIENT_SECRET="$hr_verify_bootstrap_client_secret" \
-    BANK_IBM_VERIFY_BASE_URL="$bank_verify_base_url" \
-    BANK_IBM_VERIFY_BOOTSTRAP_CLIENT_ID="$bank_verify_bootstrap_client_id" \
-    BANK_IBM_VERIFY_BOOTSTRAP_CLIENT_SECRET="$bank_verify_bootstrap_client_secret" \
-    PROJECT_NAME="$project_name" \
-    VERIFY_SETUP_DEBUG="$verify_setup_debug" \
-    python3 -u verify_preprovision.py || exit 1
-
     # Update gateway certificate config using the hostname and
     # regenerate new certificates
     echo "Generating service certificates..."
@@ -952,10 +983,9 @@ deploy_dc_agency()
                 "password: passw0rd" "password: $postgres_password"
     # Update the three admin client secrets in provider.yml
     # Use awk to update each admin client secret individually
-    awk -v deployment_secret="$deployment_admin_secret" -v tenant0_secret="$tenant0_admin_secret" -v tenant1_secret="$tenant1_admin_secret" '
+    awk -v deployment_secret="$deployment_admin_secret" -v tenant0_secret="$tenant0_admin_secret" '
     /client_id: admin$/ { in_deployment_admin=1 }
     /client_id: 00000000-0000-4000-8000-000000000000$/ { in_tenant0_admin=1 }
-    /client_id: 11111111-1111-4111-8111-111111111111$/ { in_tenant1_admin=1 }
     /client_secret:/ {
         if (in_deployment_admin) {
             print "    client_secret: " deployment_secret
@@ -964,10 +994,6 @@ deploy_dc_agency()
         } else if (in_tenant0_admin) {
             print "    client_secret: " tenant0_secret
             in_tenant0_admin=0
-            next
-        } else if (in_tenant1_admin) {
-            print "    client_secret: " tenant1_secret
-            in_tenant1_admin=0
             next
         }
     }
@@ -1077,7 +1103,7 @@ undeploy_dc_agency()
 
         # Delete the pods
         echo "Deleting the pods...."
-        kubectl delete -f dc-agency/openshift/ || echo "DC agency pods not found or could not be deleted."
+        kubectl delete -f dc-agency/openshift/ || echo "DC agency deployments not found or could not be deleted."
 
         # Delete the ConfigMaps
         echo "Deleting the ConfigMap's...."
@@ -1098,15 +1124,6 @@ undeploy_dc_agency()
     fi
 
     echo "DC Agency services undeployment completed."
-    
-    # Add warning about web apps needing redeployment only when undeploying dc-agency only
-    if [[ "$dc_agency_only" == "true" ]]; then
-        echo ""
-        echo "⚠️  WARNING: If you have web applications (bank-app, dmv-app, hr-portal) currently deployed,"
-        echo "   you will need to redeploy them to ensure they are properly configured"
-        echo "   with the new DC agency services when you start them again."
-        echo ""
-    fi
 }
 
 ###############################################################################
@@ -1138,8 +1155,6 @@ create_secret()
 
 # Default values
 command="deploy"
-web_apps_only=false
-dc_agency_only=false
 dmv_verify_base_url=""
 dmv_verify_bootstrap_client_id=""
 dmv_verify_bootstrap_client_secret=""
@@ -1150,6 +1165,7 @@ bank_verify_base_url=""
 bank_verify_bootstrap_client_id=""
 bank_verify_bootstrap_client_secret=""
 verify_setup_debug="false"
+saas_only=false
 apps_domain=""
 project_name=""
 registry_url=""
@@ -1158,8 +1174,6 @@ docker_username=""
 docker_password=""
 deployment_admin_secret=""
 tenant0_admin_secret=""
-tenant1_admin_secret=""
-tenant="0"
 
 illegal_admin_password="secret"
 
@@ -1174,21 +1188,9 @@ fi
 # Parse options
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --web-apps-only)
-            web_apps_only=true
-            shift
-            ;;
-        --dc-agency-only)
-            dc_agency_only=true
-            shift
-            ;;
         --debug)
             verify_setup_debug="true"
             shift
-            ;;
-        --tenant)
-            tenant="$2"
-            shift 2
             ;;
         --dmv-verify-base-url)
             dmv_verify_base_url="$2"
@@ -1246,6 +1248,10 @@ while [[ $# -gt 0 ]]; do
             docker_password="$2"
             shift 2
             ;;
+        --saas-only)
+            saas_only=true
+            shift
+            ;;
         *)
             # Assume this is the project name
             project_name="$1"
@@ -1257,12 +1263,6 @@ done
 # Enforce mandatory project name for all commands
 if [[ -z "$project_name" ]]; then
     echo "Error: <oc-project-name> is required."
-    usage
-fi
-
-# Validate options
-if [[ "$web_apps_only" == true && "$dc_agency_only" == true ]]; then
-    echo "Error: Cannot specify both --web-apps-only and --dc-agency-only"
     usage
 fi
 
@@ -1296,9 +1296,7 @@ case "$command" in
         push "$project_name"
         ;;
     "deploy")
-        if [[ "$dc_agency_only" == true ]]; then
-            deploy_dc_agency
-        elif [[ "$web_apps_only" == true ]]; then
+        if [[ "$saas_only" == true ]]; then
             deploy_web_apps
         else
             # Deploy both, dc-agency first
@@ -1309,21 +1307,9 @@ case "$command" in
     "undeploy")
         # Ask for confirmation before proceeding with any undeploy operation
         if [[ -n "$project_name" ]]; then
-            if [[ "$dc_agency_only" == true ]]; then
-                read -p "Are you sure you want to undeploy dc-agency services from project '$project_name'? (y/n): " confirm
-            elif [[ "$web_apps_only" == true ]]; then
-                read -p "Are you sure you want to undeploy web apps from project '$project_name'? (y/n): " confirm
-            else
-                read -p "Are you sure you want to undeploy ALL services from project '$project_name'? (y/n): " confirm
-            fi
+            read -p "Are you sure you want to undeploy ALL services from project '$project_name'? (y/n): " confirm
         else
-            if [[ "$dc_agency_only" == true ]]; then
-                read -p "Are you sure you want to undeploy dc-agency services from the current project? **WARNING: this will act against your current openshift project context** (y/n): " confirm
-            elif [[ "$web_apps_only" == true ]]; then
-                read -p "Are you sure you want to undeploy web apps from the current project? **WARNING: this will act against your current openshift project context** (y/n): " confirm
-            else
-                read -p "Are you sure you want to undeploy ALL services from the current project? **WARNING: this will act against your current openshift project context** (y/n): " confirm
-            fi
+            read -p "Are you sure you want to undeploy ALL services from the current project? **WARNING: this will act against your current openshift project context** (y/n): " confirm
         fi
         
         if [[ "$confirm" != "y" && "$confirm" != "Y" ]]; then
@@ -1331,24 +1317,19 @@ case "$command" in
             exit 0
         fi
         
-        # Proceed with undeployment
-        if [[ "$dc_agency_only" == true ]]; then
+        # Undeploy web-apps first; skip dc-agency if running in SaaS-only mode
+        undeploy_web_apps
+        if [[ "$saas_only" != true ]]; then
             undeploy_dc_agency
-        elif [[ "$web_apps_only" == true ]]; then
-            undeploy_web_apps
-        else
-            # Undeploy both, web-apps first
-            undeploy_web_apps
-            undeploy_dc_agency
-            
-            # Delete the project if specified
-            if [[ -n "$project_name" && "$command" == "undeploy" ]]; then
-                if project_exists "$project_name"; then
-                    echo "Deleting the project: $project_name..."
-                    oc delete project $project_name || echo "Failed to delete project $project_name."
-                else
-                    echo "Project $project_name no longer exists or has already been deleted."
-                fi
+        fi
+        
+        # Delete the project if specified
+        if [[ -n "$project_name" && "$command" == "undeploy" ]]; then
+            if project_exists "$project_name"; then
+                echo "Deleting the project: $project_name..."
+                oc delete project $project_name || echo "Failed to delete project $project_name."
+            else
+                echo "Project $project_name no longer exists or has already been deleted."
             fi
         fi
         ;;
